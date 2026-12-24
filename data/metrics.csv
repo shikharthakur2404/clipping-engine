@@ -1,2 +1,2 @@
 week,platform,account_handle,campaign,clip_title,post_url,views,eligible_views,payout_usd,hook_type,notes
-2026-W51,TikTok,@example,Vyro-Demo,"Example hook clip",https://example.com/post,0,0,0.00,curiosity_number,template_row
+2026-W51,TikTok,@example,Vyro-Demo,"Example hook clip",https://example.com/post,0,0,0.00,contrarian_hook;numeric_anchor,template_row

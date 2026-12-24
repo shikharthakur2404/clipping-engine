@@ -77,7 +77,9 @@ def detect_speech_ranges(
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    proc = subprocess.run(
+        cmd, check=False, capture_output=True, encoding="utf-8", errors="replace"
+    )
     if proc.returncode != 0:
         return full_range
 
@@ -161,3 +163,12 @@ def remap_segments_to_speech(
 def compacted_duration(speech_ranges: list[TimeRange]) -> float:
     """Return total duration after concatenating speech_ranges."""
     return round(sum(r.duration for r in speech_ranges), 3)
+
+
+def keep_min_duration(speech_ranges: list[TimeRange], min_total: float) -> list[TimeRange]:
+    """Put back the shortest silences until the clip is at least min_total seconds long."""
+    ranges = list(speech_ranges)
+    while len(ranges) > 1 and compacted_duration(ranges) < min_total:
+        gap = min(range(len(ranges) - 1), key=lambda i: ranges[i + 1].start - ranges[i].end)
+        ranges[gap : gap + 2] = [TimeRange(ranges[gap].start, ranges[gap + 1].end)]
+    return ranges

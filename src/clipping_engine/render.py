@@ -12,10 +12,20 @@ from typing import Optional
 from clipping_engine.jumps import (
     compacted_duration,
     detect_speech_ranges,
+    keep_min_duration,
     remap_segments_to_speech,
 )
 from clipping_engine.models import ClipCandidate, RenderedClip, TranscriptSegment, WordTiming
-from clipping_engine.overlays import build_caption_concat_script, has_pillow, render_hook_banner_png
+from clipping_engine.overlays import (
+    CAPTION_TOP,
+    build_caption_concat_script,
+    has_pillow,
+    render_hook_banner_png,
+    render_vignette_png,
+)
+from clipping_engine.tracking import track_speaker
+
+LAYOUTS = ("blur", "crop", "auto_speaker")
 
 ASS_HEADER = """[Script Info]
 ScriptType: v4.00+
@@ -101,7 +111,8 @@ def has_subtitle_burn_support() -> bool:
         ["ffmpeg", "-hide_banner", "-filters"],
         check=False,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return " subtitles " in proc.stdout or " ass " in proc.stdout
 
@@ -114,7 +125,8 @@ def has_videotoolbox() -> bool:
         ["ffmpeg", "-hide_banner", "-encoders"],
         check=False,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return "h264_videotoolbox" in proc.stdout
 
@@ -201,9 +213,22 @@ def build_srt_subtitles(
 
 
 def _run_ffmpeg_encode(cmd: list[str], label: str) -> None:
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    proc = subprocess.run(
+        cmd, check=False, capture_output=True, encoding="utf-8", errors="replace"
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed ({label}):\n{proc.stderr[-1200:]}")
+
+
+def _zoom_expression(punch_zoom: bool, opening_punch: bool) -> str:
+    """Return the zoom factor as an FFmpeg expression of t, or "" for no zoom."""
+    zooms = []
+    if opening_punch:
+        # Push in to 1.08x over the first 1.5 s, then cut back.
+        zooms.append("if(lt(t,1.5),1+0.08*t/1.5,1)")
+    if punch_zoom:
+        zooms.append("if(lt(mod(t,6),3),1,1.06)")
+    return "*".join(zooms)
 
 
 def render_clip(
@@ -219,8 +244,17 @@ def render_clip(
     banner_duration: float = 3.2,
     punch_zoom: bool = False,
     prefer_hw: bool = True,
+    opening_punch: bool = False,
+    progress_bar: bool = False,
+    vignette: bool = False,
+    scene_cuts: Optional[list[float]] = None,
+    min_duration: float = 0.0,
 ) -> RenderedClip:
-    """Render a mastered 1080x1920 H.264/AAC MP4 with optional jump-cuts & burned overlays."""
+    """Render a mastered 1080x1920 H.264/AAC MP4 with optional jump-cuts & burned overlays.
+
+    ``scene_cuts`` (source seconds) let auto_speaker jump with camera cuts. Jump-cuts never shorten
+    the clip below ``min_duration``.
+    """
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg is required to render clips.")
 
@@ -237,6 +271,7 @@ def render_clip(
         if use_jumps
         else []
     )
+    speech_ranges = keep_min_duration(speech_ranges, min_duration)
     did_jump = len(speech_ranges) > 1
     if did_jump:
         rel_segments = remap_segments_to_speech(
@@ -265,11 +300,22 @@ def render_clip(
     )
 
     banner_label = hook_banner_text if hook_banner_text is not None else candidate.suggested_title
-    use_libass = burn_captions and "Dialogue:" in ass_content and has_subtitle_burn_support()
-    use_pillow_caps = burn_captions and not use_libass and has_pillow()
+    # Pillow first, so captions look the same whether or not this ffmpeg has libass.
+    use_pillow_caps = burn_captions and has_pillow()
+    use_libass = (
+        burn_captions
+        and not use_pillow_caps
+        and "Dialogue:" in ass_content
+        and has_subtitle_burn_support()
+    )
     use_pillow_banner = bool(banner_label.strip()) and has_pillow()
 
     enc_args, _enc_name = _video_encoder_args(prefer_hw=prefer_hw)
+    speaker_x = (
+        track_speaker(source_video, candidate.start, candidate.duration, scene_cuts or [])
+        if layout == "auto_speaker"
+        else None
+    )
 
     with tempfile.TemporaryDirectory(prefix=f"clip_{stem}_") as tmp:
         tmp_dir = Path(tmp)
@@ -299,12 +345,17 @@ def render_clip(
             "-i",
             str(source_video),
         ]
+        vignette_idx: Optional[int] = None
         banner_idx: Optional[int] = None
         cap_idx: Optional[int] = None
         next_idx = 1
 
+        if vignette and has_pillow():
+            inputs.extend(["-i", str(render_vignette_png(tmp_dir / "vignette.png"))])
+            vignette_idx = next_idx
+            next_idx += 1
         if banner_png is not None:
-            inputs.extend(["-loop", "1", "-t", f"{min(banner_duration, final_duration):.3f}", "-i", str(banner_png)])
+            inputs.extend(["-i", str(banner_png)])
             banner_idx = next_idx
             next_idx += 1
         if cap_manifest is not None:
@@ -313,11 +364,24 @@ def render_clip(
             next_idx += 1
 
         fc_parts: list[str] = []
+        source_v = ["[0:v]"] * max(1, len(speech_ranges))
+        if speaker_x is not None:
+            # Pan before the jump-cuts, while t is still the clip's own clock.
+            split = ""
+            if did_jump:
+                source_v = [f"[spk{idx}]" for idx in range(len(speech_ranges))]
+                split = f",split={len(speech_ranges)}"
+            else:
+                source_v = ["[spk]"]
+            fc_parts.append(
+                "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+                f"crop=1080:1920:x='{speaker_x}':exact=1{split}{''.join(source_v)}"
+            )
         if did_jump:
             v_labels: list[str] = []
             a_labels: list[str] = []
             for idx, rng in enumerate(speech_ranges):
-                fc_parts.append(f"[0:v]trim=start={rng.start:.3f}:end={rng.end:.3f},setpts=PTS-STARTPTS[v{idx}]")
+                fc_parts.append(f"{source_v[idx]}trim=start={rng.start:.3f}:end={rng.end:.3f},setpts=PTS-STARTPTS[v{idx}]")
                 v_labels.append(f"[v{idx}]")
                 if has_audio:
                     fc_parts.append(f"[0:a]atrim=start={rng.start:.3f}:end={rng.end:.3f},asetpts=PTS-STARTPTS[a{idx}]")
@@ -334,39 +398,59 @@ def render_clip(
                 audio_src = None
             video_src = "[vcat]"
         else:
-            video_src = "[0:v]"
+            video_src = source_v[0]
             audio_src = "[0:a]" if has_audio else None
 
-        if layout == "crop":
-            zoom_expr = ""
-            if punch_zoom:
-                # Subtle 6% visual pattern interrupt every 3 seconds.
-                zoom_expr = ",crop=w='if(lt(mod(t,6),3),iw,iw/1.06)':h='if(lt(mod(t,6),3),ih,ih/1.06)':x='(iw-ow)/2':y='(ih-oh)/2',scale=1080:1920"
+        if layout in ("crop", "auto_speaker"):
+            # After speaker panning this passes through; without a face it is the center crop.
             fc_parts.append(
                 f"{video_src}scale=1080:1920:force_original_aspect_ratio=increase,"
-                f"crop=1080:1920{zoom_expr},format=yuv420p[vbase]"
+                "crop=1080:1920,format=yuv420p[vbase]"
             )
         else:
             fc_parts.append(f"{video_src}split=2[bg][fg]")
+            # Blur a quarter-size copy: it looks the same and renders about 4x faster.
             fc_parts.append(
-                "[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
-                "crop=1080:1920,boxblur=24:6[bgb]"
+                "[bg]scale=270:480:force_original_aspect_ratio=increase,"
+                "crop=270:480,boxblur=6:6,scale=1080:1920[bgb]"
             )
             fc_parts.append("[fg]scale=1080:1920:force_original_aspect_ratio=decrease[fgs]")
             fc_parts.append("[bgb][fgs]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vbase]")
 
         cur_v = "[vbase]"
+        zoom = _zoom_expression(punch_zoom and layout != "blur", opening_punch)
+        if zoom:
+            # Scale every frame, then crop back: crop evaluates its own size only once, at the start.
+            fc_parts.append(
+                f"{cur_v}scale=w='2*trunc(540*{zoom})':h='2*trunc(960*{zoom})':eval=frame,"
+                f"crop=1080:1920:x='540*{zoom}-540':y='960*{zoom}-960'[vzoom]"
+            )
+            cur_v = "[vzoom]"
+        if vignette_idx is not None:
+            fc_parts.append(f"{cur_v}[{vignette_idx}:v]overlay[vvig]")
+            cur_v = "[vvig]"
         if use_libass:
             escaped_ass = str(ass_path.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
             fc_parts.append(f"{cur_v}subtitles=filename='{escaped_ass}'[vsub]")
             cur_v = "[vsub]"
         if cap_idx is not None:
-            fc_parts.append(f"{cur_v}[{cap_idx}:v]overlay=0:0:eof_action=pass[vcap]")
+            fc_parts.append(f"{cur_v}[{cap_idx}:v]overlay=0:{CAPTION_TOP}:eof_action=pass[vcap]")
             cur_v = "[vcap]"
         if banner_idx is not None:
             end_t = min(banner_duration, final_duration)
             fc_parts.append(f"{cur_v}[{banner_idx}:v]overlay=0:0:enable='between(t,0,{end_t:.2f})'[vban]")
             cur_v = "[vban]"
+        if progress_bar:
+            # Along the top edge, because TikTok and Reels cover the bottom with their own controls.
+            fc_parts.append("color=c=0x38BDF8:s=1080x12:r=1[bar]")
+            fc_parts.append(
+                f"{cur_v}[bar]overlay=x='-w+w*t/{final_duration:.3f}':y=0:shortest=1[vbar]"
+            )
+            cur_v = "[vbar]"
+        # FFmpeg 9 leaves these two color tags unset when only the encoder options ask for them, and
+        # scaling can leave a pixel shape that is a hair off square.
+        fc_parts.append(f"{cur_v}setsar=1,setparams=color_primaries=bt709:color_trc=bt709[vout]")
+        cur_v = "[vout]"
 
         if audio_src is not None:
             fc_parts.append(
@@ -375,7 +459,13 @@ def render_clip(
             )
 
         filter_complex = ";".join(fc_parts)
-        cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", filter_complex, "-map", cur_v]
+        graph_args = ["-filter_complex", filter_complex]
+        if len(filter_complex) > 20_000:
+            # Windows caps a command at 32,767 characters, which a long moving pan can exceed.
+            graph_file = tmp_dir / "graph.txt"
+            graph_file.write_text(filter_complex, encoding="utf-8")
+            graph_args = ["-/filter_complex", str(graph_file)]
+        cmd = ["ffmpeg", "-y", *inputs, *graph_args, "-map", cur_v]
         if audio_src is not None:
             cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
         else:
@@ -388,7 +478,7 @@ def render_clip(
             # Clean fallback to libx264 if VideoToolbox rejects a filter/format combo.
             if prefer_hw and _enc_name == "h264_videotoolbox":
                 sw_args, _ = _video_encoder_args(prefer_hw=False)
-                sw_cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", filter_complex, "-map", cur_v]
+                sw_cmd = ["ffmpeg", "-y", *inputs, *graph_args, "-map", cur_v]
                 if audio_src is not None:
                     sw_cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
                 else:
@@ -409,4 +499,5 @@ def render_clip(
         hook_text=candidate.hook_text,
         suggested_title=candidate.suggested_title,
         reasons=candidate.reasons,
+        layout="crop" if layout == "auto_speaker" and speaker_x is None else layout,
     )

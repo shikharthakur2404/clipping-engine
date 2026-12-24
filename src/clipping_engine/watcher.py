@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from clipping_engine.compliance import audit_rendered_clip
-from clipping_engine.hooks import build_fallback_candidates, rank_clip_candidates
+from clipping_engine.feedback import load_hook_weights
+from clipping_engine.hooks import select_clips
 from clipping_engine.ingest import ingest_source, probe_video
 from clipping_engine.render import render_clip
 from clipping_engine.scenes import detect_scene_cuts
@@ -59,10 +60,13 @@ def watch_inbox(
             if ingest.subtitle_path or has_mlx_whisper() or has_faster_whisper() or cache.is_file():
                 segments = transcribe_video(ingest.video_path, subtitle_path=ingest.subtitle_path, cache_path=cache)
             cuts = detect_scene_cuts(ingest.video_path)
-            candidates = (
-                rank_clip_candidates(segments, meta.duration, scene_cuts=cuts, top_n=top_n)
-                if segments
-                else build_fallback_candidates(meta.duration, top_n=top_n)
+            candidates = select_clips(
+                ingest.video_path,
+                meta,
+                segments,
+                cuts,
+                top_n=top_n,
+                hook_weights=load_hook_weights(root / "data" / "hook_weights.json"),
             )
             out_dir = output_dir / ingest.slug
             rendered = []
@@ -74,6 +78,7 @@ def watch_inbox(
                     output_dir=out_dir,
                     layout=layout,
                     has_audio=meta.has_audio,
+                    scene_cuts=cuts,
                 )
                 item = clip.to_dict()
                 item["compliance"] = audit_rendered_clip(

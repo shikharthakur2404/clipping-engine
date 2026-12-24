@@ -73,6 +73,7 @@ class RenderedClip:
     hook_text: str
     suggested_title: str
     reasons: list[str]
+    layout: str = "blur"  # framing actually used: auto_speaker reports "crop" when no face was found
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

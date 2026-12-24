@@ -1,12 +1,113 @@
-"""Pre-post Vyro / Whop brief-compliance auditor for rendered vertical shorts."""
+"""Vyro / Whop campaign briefs and the pre-post QA audit for rendered vertical shorts."""
 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
+from clipping_engine.sheets import parse_number, read_rows
+
+_INACTIVE_STATUSES = {"", "template", "closed"}
+MIN_POOL_PCT = 40.0
+
+
+@dataclass(frozen=True)
+class Campaign:
+    """One active row of data/campaigns.csv with the brief rules the pipeline applies."""
+
+    name: str
+    cpm_usd: str
+    pool_remaining_pct: Optional[float]
+    min_sec: Optional[float]
+    max_sec: Optional[float]
+    required_hashtags: list[str]
+    credit_note: str
+    brief_rules: str
+    warnings: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _number(row: dict[str, str], column: str, warnings: list[str]) -> Optional[float]:
+    raw = row.get(column, "")
+    try:
+        return parse_number(raw) if raw else None
+    except ValueError:
+        warnings.append(f"{column} '{raw}' is not a plain number, so it was ignored.")
+        return None
+
+
+def load_campaigns(csv_path: Path) -> list[Campaign]:
+    """Return the active campaigns, skipping template and closed rows."""
+    campaigns: list[Campaign] = []
+    for _line, row in read_rows(csv_path):
+        if row.get("status", "").lower() in _INACTIVE_STATUSES:
+            continue
+        warnings: list[str] = []
+        pool = _number(row, "pool_remaining_pct", warnings)
+        if pool is not None and pool < MIN_POOL_PCT:
+            warnings.append(
+                f"Only {pool:g}% of the pool is left (under {MIN_POOL_PCT:g}%): "
+                "it may run dry before your clips are paid."
+            )
+        min_sec = _number(row, "min_sec", warnings)
+        max_sec = _number(row, "max_sec", warnings)
+        if min_sec is not None and max_sec is not None and min_sec > max_sec:
+            warnings.append(f"min_sec {min_sec:g} is above max_sec {max_sec:g}, so both were ignored.")
+            min_sec = max_sec = None
+        tags = re.split(r"[\s,;]+", row.get("required_hashtags", ""))
+        name_parts = (row.get("platform"), row.get("creator_or_brand"))
+        campaigns.append(
+            Campaign(
+                name=" / ".join(part for part in name_parts if part),
+                cpm_usd=row.get("cpm_usd", ""),
+                pool_remaining_pct=pool,
+                min_sec=min_sec,
+                max_sec=max_sec,
+                required_hashtags=["#" + tag.lstrip("#") for tag in tags if tag.strip("#")],
+                credit_note=row.get("credit_note", ""),
+                brief_rules=row.get("brief_rules", ""),
+                warnings=warnings,
+            )
+        )
+    return campaigns
+
+
+def find_campaign(campaigns: list[Campaign], query: str) -> Campaign:
+    """Match an active campaign by full name, else by part of it. Raises ValueError unless one fits."""
+    wanted = query.strip().lower()
+    matches = [c for c in campaigns if c.name.lower() == wanted] or [
+        c for c in campaigns if wanted in c.name.lower()
+    ]
+    if len(matches) != 1:
+        active = ", ".join(c.name for c in campaigns) or "none"
+        raise ValueError(
+            f"'{query}' matches {len(matches)} active campaigns in data/campaigns.csv. Active: {active}"
+        )
+    return matches[0]
+
+
+def clip_limits(campaign: Optional[Campaign]) -> tuple[float, float]:
+    """Return the (min, max) clip length to look for: the brief's limits, else 20-58 s."""
+    low = campaign.min_sec if campaign else None
+    high = campaign.max_sec if campaign else None
+    if low is None:
+        low = min(20.0, (high or 58.0) / 2)
+    if high is None:
+        high = max(58.0, low * 1.5)
+    return low, high
+
+
+def post_caption(title: str, campaign: Campaign) -> str:
+    """Return ready-to-paste post text with the brief's credit line and hashtags."""
+    return "\n".join(
+        part for part in (title, campaign.credit_note, " ".join(campaign.required_hashtags)) if part
+    )
 
 
 @dataclass(frozen=True)
@@ -26,10 +127,17 @@ def audit_rendered_clip(
     min_sec: float = 15.0,
     max_sec: float = 65.0,
     require_audio: bool = True,
+    campaign: Optional[Campaign] = None,
 ) -> ComplianceResult:
-    """Inspect rendered MP4 via ffprobe and verify short-form publishing specs."""
+    """Inspect rendered MP4 via ffprobe and verify short-form publishing specs.
+
+    A campaign's own duration limits replace min_sec / max_sec.
+    """
     checks: list[dict[str, Any]] = []
     warnings: list[str] = []
+    if campaign is not None:
+        min_sec = campaign.min_sec if campaign.min_sec is not None else min_sec
+        max_sec = campaign.max_sec if campaign.max_sec is not None else max_sec
 
     if not mp4_path.is_file():
         return ComplianceResult(
@@ -51,7 +159,8 @@ def audit_rendered_clip(
         ],
         check=False,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if proc.returncode != 0:
         return ComplianceResult(
@@ -72,7 +181,8 @@ def audit_rendered_clip(
     is_vertical = width == 1080 and height == 1920
     checks.append({"name": "resolution_1080x1920", "ok": is_vertical, "detail": f"{width}x{height}"})
 
-    dur_ok = min_sec <= duration <= max_sec
+    # The container can run a frame or an AAC packet past the requested length.
+    dur_ok = min_sec - 0.1 <= duration <= max_sec + 0.1
     checks.append(
         {"name": "duration_window", "ok": dur_ok, "detail": f"{duration:.1f}s (target {min_sec:.0f}-{max_sec:.0f}s)"}
     )
@@ -87,7 +197,17 @@ def audit_rendered_clip(
         warnings.append(f"Video codec is {v_stream.get('codec_name')}, H.264 is safest for IG/TikTok.")
     if duration > 48.0:
         warnings.append("Clip > 48s: verify audience retention remains tight on Reels/TikTok.")
-    warnings.append("Manual check: confirm campaign hashtags/credit & zero competitor watermarks before submitting.")
+    if campaign is None:
+        warnings.append("Manual check: confirm campaign hashtags/credit & zero competitor watermarks before submitting.")
+    else:
+        warnings.extend(campaign.warnings)
+        if campaign.required_hashtags:
+            warnings.append("Post caption must include " + " ".join(campaign.required_hashtags))
+        if campaign.credit_note:
+            warnings.append(f"Post caption must also say: {campaign.credit_note}")
+        if campaign.brief_rules:
+            warnings.append(f"Manual check against the brief: {campaign.brief_rules}")
+        warnings.append("Manual check: zero competitor watermarks before submitting.")
 
     return ComplianceResult(
         passed=all(c["ok"] for c in checks),
