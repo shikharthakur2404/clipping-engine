@@ -237,3 +237,63 @@ def test_analyze_trim_and_render_with_a_campaign(app) -> None:
     assert any("Only 30%" in w for w in item["compliance"]["warnings"])
     kit = json.loads((state.output_dir / "talk" / "publish_kit.json").read_text(encoding="utf-8"))
     assert kit["campaign"]["name"] == "Vyro / Acme"
+
+
+def test_board_alerts_and_submission_reminder(app) -> None:
+    client, state = app
+    empty = client.json("/api/board")[1]
+    assert (empty["offers"], empty["updated"]) == ([], 0.0)
+    offer = {
+        "id": "abc",
+        "url": "https://contentrewards.com/c/campaigns/abc",
+        "name": "Podcast",
+        "rate_usd": 1.5,
+        "left_pct": 80.0,
+    }
+    state.board.state["offers"] = [offer]
+    assert client.json("/api/board/use", {"id": "abc"})[1] == {
+        "campaign": "Content Rewards / Podcast"
+    }
+    names = [c["name"] for c in client.json("/api/info")[1]["campaigns"]]
+    assert names == ["Vyro / Acme", "Content Rewards / Podcast"]
+    assert client.json("/api/board/use", {"id": "gone"})[0] == 400
+
+    before = time.time()
+    posted = {"title": "My clip", "url": "javascript:alert(1)"}
+    submit_by = client.json("/api/posted", posted)[1]["submit_by"]
+    assert submit_by == pytest.approx(before + 1800, abs=5)
+    at, category, title, _body, url = state.notifier.data["due"][0]
+    assert (category, title, url) == ("deadline", "10 minutes left to submit: My clip", "")
+    assert at == pytest.approx(before + 1200, abs=5)
+    state.notifier.send_due(at)
+    view = client.json("/api/notifications")[1]
+    assert view["unread"] == 1 and set(view["categories"]) == {
+        "campaign",
+        "budget",
+        "clip",
+        "deadline",
+    }
+    changed = client.json("/api/notifications", {"read": True, "muted": ["clip"]})[1]
+    assert (changed["unread"], changed["muted"]) == (0, ["clip"])
+
+
+def test_settings_are_checked_remembered_and_shared(app, tmp_path: Path) -> None:
+    client, _state = app
+    assert client.json("/api/info")[1]["settings"] == studio.SETTINGS
+    saved = client.json("/api/settings", {"look": "night", "vignette": True, "top_n": 8})[1]
+    assert (saved["look"], saved["vignette"], saved["top_n"], saved["layout"]) == ("night", True, 8, "blur")
+    assert b'<html lang="en" data-look="night">' in client.call("/")[2]
+    assert studio.StudioState(tmp_path).settings == saved  # a restart keeps them
+
+    for bad in ({"look": '"><script>'}, {"nope": 1}, {"vignette": "yes"}, {"top_n": True}):
+        assert client.json("/api/settings", bad)[0] == 400
+    assert studio.StudioState(tmp_path).settings == saved
+    (tmp_path / "work" / "settings.json").write_text('{"look": "neon"}', encoding="utf-8")
+    assert studio.StudioState(tmp_path).settings == studio.SETTINGS
+
+
+def test_test_alert_arrives_even_when_its_category_is_off(app) -> None:
+    client, _state = app
+    client.json("/api/notifications", {"muted": ["clip"]})
+    view = client.json("/api/notifications", {"test": True})[1]
+    assert [item["title"] for item in view["items"]] == ["Test alert"]

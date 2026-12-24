@@ -174,3 +174,32 @@ If we ever build a local browser preview/trim UI for Mád (no Python install nee
 | **Snapchat Spotlight** | Unified Monetization Program (50k followers + 15k watch hrs/28d + active 10/28d); **~$0.10–$0.30 effective RPM** ([ShortSync](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQFIo6Ui_4YMlSDRP2cBIxUrAazmiZWMc-67mvoklkNMdc77LUtDugcZJrOYtrqFTT3JMKFOklKOKfZoCs5QHosbCVwibcCndp2xugcaxLkM3KREBOqMFRyS_wlkc2Yemlki1x1-SLQR7lvXDHv2fnLVGitC_bdNcJi1nhiUQ5g=) · [Storika](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGHbhUkf5Qju4GMGQfJqevcxwN6uvY9I8Yja3K75juZpIeqzWofHbVhoDc4VHeJUsieBeH_uHFobpXStiW0MQnqwkhDswq2rZ2wf6GqRU7kK9TX-KKLhnyho2rJwfmTnjAJaE1TCBJZ1yFrV40L3F9GCajFA-XF)) | Suppresses recycled & wholly AI-generated clips; high entry barrier + very low RPM | **Hard Skip** — 5–15× worse CPM than Whop/Vyro campaigns |
 | **X / Twitter** | Creator Ad Share + **Vyro / Content Rewards** cross-posting campaigns ([Reap Comparison](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQH3xARKoXZojgpqnFLhLpeIAtR9VBFBVlt8fRabL76Bsb6Hh6KREEM59hNvVN_CUf7XLC-m2Jr6uRCuKFOt31YbCdAy2gfwfP6Kk9X5pBP5Al_JWXCLCsjfg3U-) · [Content Rewards History](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGTknkkCUOQDLAvFL9jaQ_k2UT9rcPdKE1ci5ud7X7L66MkLIQ2BrpRG6quhil8irwYFitzrigMCFLUZW_u1hNT68zUHGGI9iHAT3OuPQLQ4QPT6cf-1nC2l_SMRp5W8iSKA_Icx6zlCkkzQioK0PYPgA==)) | Active "clipping meta" discussion; Whop handles Vyro payouts ($25 min cashout) | **Optional secondary** *only* when a Whop/Vyro campaign explicitly pays for X views |
 
+---
+
+## 7. Market Check (24 December 2026)
+
+> **How this was done:** about 45 pages read in full (33 articles, plus platform rules, live campaign boards, API docs and Vyro's X profile). **No Reddit posts**, because Reddit was not accessible to the tool that did this check. Nearly every source sells clipping tools or campaigns, so treat the numbers as optimistic.
+
+### What clips really earn
+| Finding | Number | Source |
+| :--- | :--- | :--- |
+| Clips that earn anything | 2,256 of 95,959 (2.4%), Sep 5 to Dec 4, 2026 | [Ssemble, own platform data](https://www.ssemble.com/answers/is-clipping-worth-it) |
+| Average earning clip there | $2.53 ($5.91 Instagram, $3.11 TikTok, $1.32 YouTube) | same |
+| Where the money goes | 88 clips above 10,000 views made about 35% of it | same |
+| Typical approved clip | about $7.90 before a 10% fee, Dec 14, 2026 | [Content Rewards, own platform data](https://contentrewards.com/blog/does-clipping-actually-make-money) |
+| Typical clipper per campaign | about 3 approved clips and $22 | same |
+| Clipping directly for clients | $1,000 a month for 20 to 40 clips (a vendor's published plan) | [Vidpros](https://vidpros.com/clipping-agency/) |
+| Podcast retainers | $800 to $3,000 a month (a vendor's estimate) | [ClipSpeed](https://www.clipspeed.ai/blog/how-to-price-clipping-services.html) |
+
+**Reading:** a client pays roughly $25 to $50 per clip, against about $7 after fees for a typical *approved* campaign clip, and a client pays whether or not a clip goes viral. Campaigns are the way to practice and build a portfolio. Clients are the likelier way to a steady income.
+
+### Rules that cost money when missed
+- Content Rewards only accepts a post within **30 minutes** of posting, and one post can enter one campaign ([FAQ](https://contentrewards.com/faqs), [rejections](https://contentrewards.com/articles/why-clips-get-rejected)).
+- Common rejections: a missed brief detail, a missing ad disclosure, reused edits. Bought views mean a permanent ban.
+- Some campaigns pay only for viewers in certain countries. Check before editing.
+- Instagram stops recommending accounts that mostly repost. A frame, watermark, caption or credit line does not count as original; real additions do ([Instagram](https://creators.instagram.com/blog/rewarding-original-creators-on-instagram)).
+- Vyro bans scrapers and automation, so this project does not read it automatically ([content requirements](https://vyro.com/content-requirements)).
+
+### Free hosting
+- [GitHub Student Developer Pack](https://education.github.com/pack), checked today: $100 Azure credit without a credit card, Heroku $13 a month for 24 months, GitHub Pro, free domains. DigitalOcean's credit was not on the list.
+- Rendering stays on our own computer, which is free and faster than what those credits buy. Only the campaign watcher runs in the cloud, on GitHub Actions, which is free for public repositories.

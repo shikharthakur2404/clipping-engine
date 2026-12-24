@@ -28,6 +28,7 @@ class Campaign:
     credit_note: str
     brief_rules: str
     warnings: list[str]
+    url: str = ""  # the campaign's own page
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -42,14 +43,25 @@ def _number(row: dict[str, str], column: str, warnings: list[str]) -> Optional[f
         return None
 
 
-def load_campaigns(csv_path: Path) -> list[Campaign]:
-    """Return the active campaigns, skipping template and closed rows."""
+def load_campaigns(
+    csv_path: Path, live: Optional[dict[str, dict[str, Any]]] = None
+) -> list[Campaign]:
+    """Return the active campaigns, skipping template and closed rows.
+
+    ``live`` maps campaign pages to their current budget and status, which beat the typed-in ones.
+    """
     campaigns: list[Campaign] = []
     for _line, row in read_rows(csv_path):
         if row.get("status", "").lower() in _INACTIVE_STATUSES:
             continue
         warnings: list[str] = []
+        links = (row.get("campaign_url", ""), row.get("source_url_or_path", ""))
+        url = next((link for link in links if "/campaigns/" in link), "")
+        now = (live or {}).get(url, {})
         pool = _number(row, "pool_remaining_pct", warnings)
+        pool = now.get("left_pct", pool)
+        if not now.get("open", True):
+            warnings.append("It has stopped accepting clips, so new posts earn nothing.")
         if pool is not None and pool < MIN_POOL_PCT:
             warnings.append(
                 f"Only {pool:g}% of the pool is left (under {MIN_POOL_PCT:g}%): "
@@ -73,6 +85,7 @@ def load_campaigns(csv_path: Path) -> list[Campaign]:
                 credit_note=row.get("credit_note", ""),
                 brief_rules=row.get("brief_rules", ""),
                 warnings=warnings,
+                url=url,
             )
         )
     return campaigns

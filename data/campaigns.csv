@@ -1,3 +1,3 @@
-platform,creator_or_brand,niche,cpm_usd,min_views,clip_cap_usd,pool_remaining_pct,source_url_or_path,brief_rules,min_sec,max_sec,required_hashtags,credit_note,status
-Vyro,Example Creator,Entertainment,1.50,5000,500,80,https://example.com/approved-source,"No watermarks; original hook required",20,45,#ad #example,Credit @examplecreator,template
-Whop,Example SaaS/Finance,Finance,4.00,1000,1000,65,https://example.com/approved-source,"Tag sponsor account; vertical 9:16",15,60,#ad #sponsor,Tag @examplesaas,template
+platform,creator_or_brand,niche,cpm_usd,min_views,clip_cap_usd,pool_remaining_pct,source_url_or_path,brief_rules,min_sec,max_sec,required_hashtags,credit_note,campaign_url,status
+Vyro,Example Creator,Entertainment,1.50,5000,500,80,https://example.com/approved-source,"No watermarks; original hook required",20,45,#ad #example,Credit @examplecreator,,template
+Whop,Example SaaS/Finance,Finance,4.00,1000,1000,65,https://example.com/approved-source,"Tag sponsor account; vertical 9:16",15,60,#ad #sponsor,Tag @examplesaas,,template

@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 from typing import Optional
 
 from clipping_engine import __version__
+from clipping_engine.board import Board
 from clipping_engine.compliance import (
     audit_rendered_clip,
     clip_limits,
     find_campaign,
-    load_campaigns,
     post_caption,
 )
 from clipping_engine.feedback import (
@@ -25,6 +26,7 @@ from clipping_engine.feedback import (
 )
 from clipping_engine.hooks import HOOK_TAGS, OLLAMA_MODEL, has_ollama_model, select_clips
 from clipping_engine.ingest import ingest_source, probe_video
+from clipping_engine.notify import Notifier
 from clipping_engine.overlays import has_pillow
 from clipping_engine.render import (
     LAYOUTS,
@@ -41,6 +43,12 @@ from clipping_engine.watcher import watch_inbox
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def _board(root: Path) -> Board:
+    # NTFY_TOPIC is set by the cloud watcher in .github/workflows.
+    topic = os.environ.get("NTFY_TOPIC", "")
+    return Board(root, Notifier(root / "work" / "notifications.json", secret_topic=topic))
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -96,7 +104,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     campaign = None
     if args.campaign is not None:
         try:
-            campaign = find_campaign(load_campaigns(root / "data" / "campaigns.csv"), args.campaign)
+            campaign = find_campaign(_board(root).campaigns(), args.campaign)
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return 2
@@ -214,7 +222,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 def _cmd_status(_args: argparse.Namespace) -> int:
     data_dir = _project_root() / "data"
-    campaigns = load_campaigns(data_dir / "campaigns.csv")
+    campaigns = _board(_project_root()).campaigns()
     clips, warnings = load_metrics(data_dir / "metrics.csv")
     total_payout = sum(c.payout_usd for c in clips)
 
@@ -228,6 +236,31 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     print(f"  Total views      : {sum(c.views for c in clips):,.0f}")
     print(f"  Total payout USD : ${total_payout:,.2f} (split: ${total_payout / 2:,.2f} each)")
     print("  Monthly goal     : €5,000 gross (€2,500 each)")
+    return 0
+
+
+def _cmd_campaigns(args: argparse.Namespace) -> int:
+    root = Path(args.workdir).resolve() if args.workdir else _project_root()
+    board = _board(root)
+    try:
+        board.refresh()
+    except (OSError, ValueError) as exc:
+        print(f"Could not update the campaign list: {exc}", file=sys.stderr)
+        if not board.state["offers"]:
+            return 1
+    offers = [
+        o
+        for o in board.state["offers"]
+        if o["kind"] != "pool" and o["rate_usd"] >= args.min_rate and (o["left_pct"] or 0) >= 10
+    ]
+    offers.sort(key=lambda o: -(o["left_per_clipper"] or 0))
+    print(f"{'pay':>7s} {'left':>10s} {'clippers':>8s} {'left each':>10s}  campaign")
+    for o in offers[: args.top_n]:
+        note = " (pays only for some countries)" if o["by_country"] else ""
+        print(
+            f"{o['rate_usd']:7.2f} {o['left_usd'] or 0:10,.0f} {o['clippers']:8d} "
+            f"{o['left_per_clipper'] or 0:10,.0f}  {o['name']}{note}"
+        )
     return 0
 
 
@@ -267,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_learn = sub.add_parser("learn", help="Turn data/metrics.csv results into hook weights.")
     p_learn.set_defaults(func=_cmd_learn)
+
+    p_cam = sub.add_parser("campaigns", help="List open paid campaigns, best room first.")
+    p_cam.add_argument("--min-rate", type=float, default=1.0, help="Lowest pay per 1,000 views.")
+    p_cam.add_argument("--top-n", type=int, default=15)
+    p_cam.add_argument("--workdir", help="Override project work root.")
+    p_cam.set_defaults(func=_cmd_campaigns)
 
     p_stu = sub.add_parser("studio", help="Launch local Web Studio UI (http://127.0.0.1:8787).")
     p_stu.add_argument("--port", type=int, default=8787)

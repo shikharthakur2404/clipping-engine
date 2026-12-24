@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 import webbrowser
@@ -20,17 +21,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
+from clipping_engine.board import SITE, Board
 from clipping_engine.compliance import (
     audit_rendered_clip,
     clip_limits,
     find_campaign,
-    load_campaigns,
     post_caption,
 )
 from clipping_engine.feedback import load_hook_weights
 from clipping_engine.hooks import select_clips
 from clipping_engine.ingest import ingest_source, is_url, probe_video
 from clipping_engine.models import ClipCandidate, TranscriptSegment
+from clipping_engine.notify import Notifier
 from clipping_engine.overlays import has_pillow, render_hook_banner_png
 from clipping_engine.render import LAYOUTS, has_videotoolbox, render_clip
 from clipping_engine.scenes import detect_scene_cuts
@@ -38,6 +40,23 @@ from clipping_engine.tracking import face_backend
 from clipping_engine.transcribe import has_faster_whisper, has_mlx_whisper, transcribe_video
 
 MAX_TRIM_SEC = 3.0
+LOOKS = ("", "light", "dark", "night")
+# Choices the Studio remembers, with their defaults. Saved on the computer, so a phone shares them.
+SETTINGS: dict[str, Any] = {
+    "look": "",
+    "layout": "blur",
+    "jump_cuts": True,
+    "burn_captions": True,
+    "opening_punch": False,
+    "punch_zoom": False,
+    "progress_bar": False,
+    "vignette": False,
+    "prefer_hw": True,
+    "top_n": 5,
+    "board_rate": "1",
+    "board_platform": "",
+    "board_sort": "room",
+}
 _PHONE_BIND = "0.0.0.0"  # every network interface, but only with a key
 
 _STUDIO_HTML = """<!DOCTYPE html>
@@ -48,32 +67,34 @@ _STUDIO_HTML = """<!DOCTYPE html>
 <meta name="color-scheme" content="light dark" />
 <title>Clipping Engine Studio</title>
 <style>
+/* Calm on purpose: soft contrast, muted colors, no pure white or black. Text stays above 4.5:1. */
 :root {
-  --bg-light: #f8fafc;
-  --bg-dark: #0b1120;
-  --surface-light: #ffffff;
-  --surface-dark: #111827;
-  --surface-2-light: #f1f5f9;
-  --surface-2-dark: #1e293b;
-  --text-light: #0f172a;
-  --text-dark: #f1f5f9;
-  --muted-light: #475569;
-  --muted-dark: #94a3b8;
-  --border-light: #cbd5e1;
-  --border-dark: #334155;
-  --accent-light: #0369a1;
-  --accent-dark: #38bdf8;
-  --accent-text-light: #ffffff;
-  --accent-text-dark: #082f49;
-  --ok-light: #166534;
-  --ok-dark: #4ade80;
-  --warn-light: #92400e;
-  --warn-dark: #fbbf24;
-  --bad-light: #991b1b;
-  --bad-dark: #f87171;
-  /* The gold of the burned-in captions marks whatever is active. */
-  --mark: #facc15;
-  --mark-text: #0f172a;
+  --bg-light: #eef0eb;
+  --bg-dark: #1d2023;
+  --surface-light: #f6f7f3;
+  --surface-dark: #25292d;
+  --surface-2-light: #e4e7df;
+  --surface-2-dark: #2d3237;
+  --text-light: #2b302d;
+  --text-dark: #d6d5cf;
+  --muted-light: #565e58;
+  --muted-dark: #a3a59f;
+  --border-light: #b9c0b4;
+  --border-dark: #4a5258;
+  --accent-light: #2f6b5f;
+  --accent-dark: #8bb8ab;
+  --accent-text-light: #f6f7f3;
+  --accent-text-dark: #1b2421;
+  --ok-light: #38663c;
+  --ok-dark: #93bf92;
+  --warn-light: #7a5018;
+  --warn-dark: #d6ab72;
+  --bad-light: #8f3f38;
+  --bad-dark: #dc9a90;
+  --mark-light: #e2c27a;
+  --mark-dark: #cfae68;
+  --mark-text-light: #2b2a22;
+  --mark-text-dark: #25221a;
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);
@@ -86,6 +107,8 @@ _STUDIO_HTML = """<!DOCTYPE html>
   --ok: var(--ok-light);
   --warn: var(--warn-light);
   --bad: var(--bad-light);
+  --mark: var(--mark-light);
+  --mark-text: var(--mark-text-light);
 
   color-scheme: light dark;
   accent-color: var(--accent);
@@ -103,6 +126,8 @@ _STUDIO_HTML = """<!DOCTYPE html>
     --ok: var(--ok-dark);
     --warn: var(--warn-dark);
     --bad: var(--bad-dark);
+    --mark: var(--mark-dark);
+    --mark-text: var(--mark-text-dark);
   }
 }
 @supports (color: light-dark(white, black)) {
@@ -118,8 +143,29 @@ _STUDIO_HTML = """<!DOCTYPE html>
     --ok: light-dark(var(--ok-light), var(--ok-dark));
     --warn: light-dark(var(--warn-light), var(--warn-dark));
     --bad: light-dark(var(--bad-light), var(--bad-dark));
+    --mark: light-dark(var(--mark-light), var(--mark-dark));
+    --mark-text: light-dark(var(--mark-text-light), var(--mark-text-dark));
     scrollbar-color: var(--muted) var(--surface-2);
   }
+}
+@supports not (color: light-dark(white, black)) { .look { display: none !important; } }
+:root[data-look="light"] { color-scheme: light; }
+:root[data-look="dark"] { color-scheme: dark; }
+:root[data-look="night"] {
+  color-scheme: dark;
+  --bg-dark: #1a1613;
+  --surface-dark: #221d19;
+  --surface-2-dark: #2b2520;
+  --text-dark: #cdbfae;
+  --muted-dark: #a09382;
+  --border-dark: #4b4138;
+  --accent-dark: #c79a63;
+  --accent-text-dark: #231a10;
+  --ok-dark: #a3ad7c;
+  --warn-dark: #d19a5b;
+  --bad-dark: #d08f7d;
+  --mark-dark: #b98f52;
+  --mark-text-dark: #1f180e;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -143,6 +189,8 @@ h1 { margin: 0; font-size: 1.15rem; letter-spacing: -0.01em; }
 h2 { margin: 0 0 16px; font-size: 1.6rem; line-height: 1.2; letter-spacing: -0.02em; }
 h3 { margin: 0; font-size: 1rem; line-height: 1.35; }
 p { margin: 0; }
+a { color: var(--accent); }
+#style-now { margin-bottom: 16px; }
 h3, p { overflow-wrap: anywhere; } /* one long word must not widen a small phone's page */
 section { padding: 28px 0; border-bottom: 1px solid var(--border); }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
@@ -234,6 +282,27 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .checks label { display: inline-flex; align-items: center; gap: 9px; min-height: 40px; font-weight: 500; }
 .note { display: grid; gap: 6px; margin-top: 14px; }
 
+.offers, .alerts { margin: 16px 0 0; padding: 0; list-style: none; }
+.offer {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 20px;
+  align-items: center;
+  padding: 14px 0;
+  border-top: 1px solid var(--border);
+}
+.offer strong { font-size: 1.15rem; }
+.offer .actions { display: flex; gap: 8px; }
+.new { padding: 1px 7px; border-radius: 4px; background: var(--mark); color: var(--mark-text); font-weight: 700; }
+.alerts li { display: grid; grid-template-columns: auto 1fr; gap: 10px; padding: 12px 0; border-top: 1px solid var(--border); }
+.alerts li.unread h3::after { content: " new"; color: var(--warn); font-size: 0.8rem; }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.in-settings .guide, .in-settings main > section:not(#settings) { display: none; }
+#settings h3 { margin: 26px 0 10px; font-size: 1.15rem; }
+#settings label { max-width: 520px; }
+#bell-count:empty { display: none; }
+#bell-count { min-width: 1.5em; padding: 0 6px; border-radius: 999px; background: var(--mark); color: var(--mark-text); text-align: center; }
+
 .hooks { margin: 0; padding: 0; list-style: none; }
 .hook {
   display: grid;
@@ -285,6 +354,8 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
   .hook-text { display: contents; }
   .banner-field, .tags { grid-column: 1 / -1; }
   #find, #go { width: 100%; }
+  .offer { grid-template-columns: 1fr; }
+  .offer .actions > * { flex: 1; }
 }
 @media (max-width: 350px) { .steps { gap: 0; } .steps a { padding: 0 6px; font-size: 0.85rem; } }
 @media (prefers-reduced-motion: reduce) { #hint.wait .icon { animation: none; } }
@@ -296,6 +367,10 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
   <symbol id="i-pick" viewBox="0 0 24 24"><path d="M4 7l1.6 1.6L8.5 5.5M4 16l1.6 1.6 2.9-3.1M12.5 7H20M12.5 16H20"/></symbol>
   <symbol id="i-render" viewBox="0 0 24 24"><rect x="6.5" y="3" width="11" height="18" rx="2"/><path d="M10.5 9v6l4.5-3z"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 20h14"/></symbol>
+  <symbol id="i-paid" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M14.6 9.2c-.5-.9-1.4-1.4-2.6-1.4-1.5 0-2.6.8-2.6 2s1 1.7 2.6 2.1 2.7.9 2.7 2.2-1.2 2.1-2.7 2.1c-1.3 0-2.3-.6-2.8-1.6M12 6v12"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
   <symbol id="i-next" viewBox="0 0 24 24"><path d="M5 12h13M12.5 6.5L18 12l-5.5 5.5"/></symbol>
   <symbol id="i-wait" viewBox="0 0 24 24"><path d="M12 4a8 8 0 1 0 8 8"/></symbol>
   <symbol id="i-done" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
@@ -306,16 +381,21 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
 
 <header>
   <h1>Clipping Engine Studio</h1>
-  <button id="phone-open" class="quiet" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-phone"></use></svg>Use on your phone</button>
+  <div class="tools">
+    <button id="bell" class="quiet" type="button"><svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg>Alerts <span id="bell-count"></span></button>
+    <a id="gear" class="button quiet" href="#settings"><svg class="icon" aria-hidden="true"><use href="#i-gear"></use></svg>Settings</a>
+    <button id="phone-open" class="quiet" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-phone"></use></svg>Use on your phone</button>
+  </div>
 </header>
 
 <nav class="guide" aria-label="Steps">
   <div>
     <ol class="steps">
-      <li><a href="#add"><svg class="icon" aria-hidden="true"><use href="#i-add"></use></svg><span>Add video</span></a></li>
-      <li><a href="#pick"><svg class="icon" aria-hidden="true"><use href="#i-pick"></use></svg><span>Pick hooks</span></a></li>
+      <li><a href="#paid"><svg class="icon" aria-hidden="true"><use href="#i-paid"></use></svg><span>Campaign</span></a></li>
+      <li><a href="#add"><svg class="icon" aria-hidden="true"><use href="#i-add"></use></svg><span>Video</span></a></li>
+      <li><a href="#pick"><svg class="icon" aria-hidden="true"><use href="#i-pick"></use></svg><span>Hooks</span></a></li>
       <li><a href="#render"><svg class="icon" aria-hidden="true"><use href="#i-render"></use></svg><span>Render</span></a></li>
-      <li><a href="#save"><svg class="icon" aria-hidden="true"><use href="#i-save"></use></svg><span>Save and post</span></a></li>
+      <li><a href="#save"><svg class="icon" aria-hidden="true"><use href="#i-save"></use></svg><span>Post</span></a></li>
     </ol>
     <p id="hint" class="with-icon" role="status" aria-live="polite"></p>
   </div>
@@ -332,15 +412,71 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
     <p class="small">Keep this computer on, because it does the rendering. If the page does not load, allow Python when the firewall asks. Anyone with this link can use the Studio until you close it.</p>
   </section>
 
+  <section id="alerts" hidden aria-labelledby="alerts-title">
+    <h2 id="alerts-title">Alerts</h2>
+    <label for="alert-filter">Show<select id="alert-filter"></select></label>
+    <ol id="alert-list" class="alerts"></ol>
+    <p><a href="#settings">Choose your alerts in Settings</a></p>
+  </section>
+
+  <section id="settings" hidden aria-labelledby="settings-title">
+    <h2 id="settings-title">Settings</h2>
+    <p class="small">Everything is saved as you change it, for this computer and your phone.</p>
+
+    <div class="look">
+      <h3>Colors</h3>
+      <label for="look">Look of the Studio<select id="look" data-setting="look"><option value="">Like my device</option><option value="light">Light</option><option value="dark">Dark</option><option value="night">Night, warm and dim</option></select></label>
+    </div>
+
+    <h3>Alerts</h3>
+    <div id="alert-kinds" class="checks"></div>
+    <label for="alert-rate">Only tell me about new campaigns that pay at least
+      <select id="alert-rate"><option value="0">Anything</option><option value="1">$1 per 1,000 views</option><option value="1.5">$1.50 per 1,000 views</option><option value="2">$2 per 1,000 views</option></select>
+    </label>
+    <div class="checks"><label><input id="alert-phone" type="checkbox" /> Also send alerts to my phone</label></div>
+    <p id="alert-phone-help" class="small" hidden></p>
+    <div class="tools">
+      <button id="alert-desktop" class="quiet" type="button" hidden>Show alerts on this computer</button>
+      <button id="alert-test" class="quiet" type="button">Send a test alert</button>
+    </div>
+
+    <h3>Clip style</h3>
+    <div id="style" class="checks">
+      <label><input data-setting="jump_cuts" type="checkbox" /> Cut out silences</label>
+      <label><input data-setting="burn_captions" type="checkbox" /> Captions</label>
+      <label><input data-setting="opening_punch" type="checkbox" /> Push in during the first 1.5 s</label>
+      <label><input data-setting="punch_zoom" type="checkbox" /> Zoom every 3 s (not with the blurred background)</label>
+      <label><input data-setting="progress_bar" type="checkbox" /> Progress bar</label>
+      <label><input data-setting="vignette" type="checkbox" /> Dark corners</label>
+      <label id="hw" hidden><input data-setting="prefer_hw" type="checkbox" /> Use the Mac's video chip</label>
+    </div>
+
+    <h3>System check</h3>
+    <ul id="system" class="small"></ul>
+    <a class="button" href="#paid">Done</a>
+  </section>
+
+  <section id="paid" aria-labelledby="paid-title">
+    <h2 id="paid-title">Campaign</h2>
+    <p id="board-age" class="small" role="status"></p>
+    <div class="fields">
+      <label for="f-rate">Pays at least<select id="f-rate" data-setting="board_rate"><option value="0">Any rate</option><option value="1">$1 per 1,000 views</option><option value="1.5">$1.50 per 1,000 views</option><option value="2">$2 per 1,000 views</option></select></label>
+      <label for="f-platform">Where you post<select id="f-platform" data-setting="board_platform"><option value="">Anywhere</option><option>TikTok</option><option>Instagram</option><option>YouTube</option><option>X</option></select></label>
+      <label for="f-sort">Sort by<select id="f-sort" data-setting="board_sort"><option value="room">Most money left per clipper</option><option value="rate">Highest pay</option><option value="new">Newest</option></select></label>
+    </div>
+    <ol id="offers" class="offers"></ol>
+    <button id="more" class="quiet" type="button" hidden>Show all</button>
+  </section>
+
   <section id="add" aria-labelledby="add-title">
-    <h2 id="add-title">Add video</h2>
+    <h2 id="add-title">Video</h2>
     <label for="source">Link to an approved video, or a file path on the computer
       <input id="source" type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://www.youtube.com/watch?v=..." />
     </label>
     <div class="fields">
       <label for="inbox">Or a file from the inbox folder<select id="inbox"></select></label>
       <label for="campaign">Campaign<select id="campaign"></select></label>
-      <label for="count">How many hooks<input id="count" type="number" min="1" max="15" value="5" /></label>
+      <label for="count">How many hooks<input id="count" data-setting="top_n" type="number" min="1" max="15" value="5" /></label>
     </div>
     <div id="brief" class="note small" hidden></div>
     <div class="checks">
@@ -350,40 +486,28 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
   </section>
 
   <section id="pick" hidden aria-labelledby="pick-title">
-    <h2 id="pick-title">Pick hooks</h2>
+    <h2 id="pick-title">Hooks</h2>
     <ol id="hooks" class="hooks"></ol>
   </section>
 
   <section id="render" hidden aria-labelledby="render-title">
     <h2 id="render-title">Render</h2>
     <label for="layout">Framing
-      <select id="layout">
+      <select id="layout" data-setting="layout">
         <option value="blur">Whole picture on a blurred background</option>
         <option value="crop">Center crop</option>
         <option value="auto_speaker">Follow the speaker</option>
       </select>
     </label>
-    <div class="checks">
-      <label><input data-opt="jump_cuts" type="checkbox" checked /> Cut out silences</label>
-      <label><input data-opt="burn_captions" type="checkbox" checked /> Captions</label>
-      <label><input data-opt="opening_punch" type="checkbox" /> Push in during the first 1.5 s</label>
-      <label><input data-opt="punch_zoom" type="checkbox" /> Zoom every 3 s (not with blur)</label>
-      <label><input data-opt="progress_bar" type="checkbox" /> Progress bar</label>
-      <label><input data-opt="vignette" type="checkbox" /> Dark corners</label>
-      <label id="hw" hidden><input data-opt="prefer_hw" type="checkbox" checked /> Use the Mac's video chip</label>
-    </div>
+    <p id="style-now" class="small note"></p>
     <button id="go" type="button"></button>
   </section>
 
   <section id="save" hidden aria-labelledby="save-title">
-    <h2 id="save-title">Save and post</h2>
+    <h2 id="save-title">Post</h2>
     <div id="clips" class="clips"></div>
   </section>
 
-  <details>
-    <summary>System check</summary>
-    <ul id="system" class="small"></ul>
-  </details>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -391,8 +515,13 @@ const all = (selector, root = document) => [...root.querySelectorAll(selector)];
 // Escapes quotes too, because titles and subtitles also end up inside attributes.
 const esc = (value) => String(value == null ? "" : value).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
 const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
-const STEPS = ["add", "pick", "render", "save"];
+const STEPS = ["paid", "add", "pick", "render", "save"];
+const ALERT_ICONS = { campaign: "paid", budget: "warn", clip: "render", deadline: "clock" };
 let info = { campaigns: [] };
+let board = { offers: [], updated: 0, problem: "" };
+let alerts = { items: [], categories: {}, muted: [] };
+let lastAlert = null;
+let showAll = false;
 let session = null;
 let videoLength = 0;
 let poll = null;
@@ -572,6 +701,7 @@ function showClips(items) {
         <h3>${esc(item.suggested_title)}</h3>
         <p class="with-icon small ${report.passed ? "" : "warn"}">${icon(report.passed ? "done" : "warn")}<span>${item.duration} s. ${report.passed ? "All checks passed." : "Fix first: " + esc(failed.map((f) => `${f.name} ${f.detail}`).join(", "))}</span></p>
         <a class="button" href="${esc(url)}&amp;download=1" download>${icon("save")}Save clip</a>
+        <button class="quiet posted" type="button" data-title="${esc(item.suggested_title)}" data-url="${esc(item.campaign_url || "")}">${icon("clock")}I posted it</button>
         ${item.post_caption ? `<label>Post text<textarea readonly rows="4">${esc(item.post_caption)}</textarea></label>
         <button class="quiet copy" type="button">${icon("copy")}Copy post text</button>` : ""}
         <details><summary>Before you post</summary>
@@ -587,6 +717,19 @@ function showClips(items) {
 }
 
 $("clips").addEventListener("click", async (event) => {
+  const posted = event.target.closest(".posted");
+  if (posted) {
+    try {
+      const { submit_by: until } = await api("/api/posted", { title: posted.dataset.title, url: posted.dataset.url });
+      const time = new Date(until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      posted.disabled = true;
+      posted.innerHTML = icon("clock") + `Submit the link by ${time}`;
+      guide("save", `Now paste the post's link on the campaign page, by ${time}. Content Rewards refuses posts older than 30 minutes.`);
+    } catch (err) {
+      guide("save", err.message, "warn");
+    }
+    return;
+  }
   const button = event.target.closest(".copy");
   if (!button) return;
   await navigator.clipboard.writeText(button.closest(".clip").querySelector("textarea").value);
@@ -625,7 +768,7 @@ $("go").addEventListener("click", async () => {
     request.banners[rank] = row.querySelector(".banner").value;
     request.trims[rank] = trimmed(row).shifts;
   });
-  all("[data-opt]").forEach((box) => { request[box.dataset.opt] = box.checked; });
+  all("#style [data-setting]").forEach((box) => { request[box.dataset.setting] = box.checked; });
   busy(true);
   guide("render", "Starting...", "wait");
   try {
@@ -660,8 +803,192 @@ $("phone-copy").addEventListener("click", async () => {
   $("phone-copy").innerHTML = icon("done") + "Copied";
 });
 
+function ageInDays(age) {
+  const match = /^([0-9]+)(d|w|mo|y)$/.exec(age);
+  return match ? Number(match[1]) * { d: 1, w: 7, mo: 30, y: 365 }[match[2]] : 0;
+}
+
+const money = (n) => "$" + Math.round(n).toLocaleString("en-US");
+
+function payText(o) {
+  if (o.kind === "pool") return `<strong>${money(o.budget_usd || 0)}</strong> prize pool, shared by views`;
+  const rate = o.rate_usd % 1 ? o.rate_usd.toFixed(2) : o.rate_usd;
+  return `<strong>$${rate}</strong> per ${o.kind === "post" ? "post" : "1,000 views"}`;
+}
+
+function drawBoard() {
+  const minutes = Math.round((Date.now() / 1000 - board.updated) / 60);
+  const age = minutes < 1 ? "just now" : minutes < 60 ? `${minutes} min ago` : `${Math.round(minutes / 60)} h ago`;
+  const source = " From Content Rewards. For MrBeast's Vyro, turn on its own email alerts.";
+  if (!board.updated) $("board-age").textContent = board.problem === "offline" ? "You are offline. The list loads by itself once you are back online." : "Loading the campaign list...";
+  else if (board.problem === "offline") $("board-age").textContent = `You are offline. This list is from ${age} and updates by itself once you are back online.`;
+  else $("board-age").textContent = (board.problem ? board.problem + " " : "") + `Updated ${age}, and again every half hour.` + source;
+
+  const floor = Number($("f-rate").value);
+  const platform = $("f-platform").value;
+  const mine = new Set(info.campaigns.map((c) => c.url));
+  const list = board.offers.filter((o) =>
+    (o.kind === "pool" || o.rate_usd >= floor) &&
+    (!platform || o.platforms.includes(platform)) &&
+    (o.left_pct == null || o.left_pct >= 10));
+  const orders = {
+    room: (a, b) => (b.left_per_clipper ?? -1) - (a.left_per_clipper ?? -1),
+    rate: (a, b) => (b.rate_usd ?? 0) - (a.rate_usd ?? 0),
+    new: (a, b) => ageInDays(a.age) - ageInDays(b.age),
+  };
+  list.sort(orders[$("f-sort").value]);
+  $("offers").innerHTML = (showAll ? list : list.slice(0, 8)).map((o) => `
+    <li class="offer">
+      <div>
+        <h3>${esc(o.name)}</h3>
+        <p>${payText(o)}</p>
+        <p class="small">${o.left_usd == null ? "Shared" : `${money(o.left_usd)} of ${money(o.budget_usd)} left, shared`} by ${o.clippers === 1 ? "1 clipper" : `${o.clippers.toLocaleString("en-US")} clippers`} so far.</p>
+        <p class="small">${ageInDays(o.age) <= 2 ? `<span class="new">New</span> ` : ""}${esc(o.platforms.join(", "))}</p>
+        ${o.by_country ? `<p class="small warn with-icon">${icon("warn")}<span>Pays only for viewers in some countries. Check yours first.</span></p>` : ""}
+      </div>
+      <div class="actions">
+        <a class="button quiet" href="${esc(o.url)}" target="_blank" rel="noopener">Open campaign</a>
+        ${mine.has(o.url) ? `<button type="button" disabled>In your list</button>` : `<button class="use" type="button" data-id="${esc(o.id)}">Use it</button>`}
+      </div>
+    </li>
+  `).join("");
+  $("more").hidden = showAll || list.length <= 8;
+  $("more").textContent = `Show all ${list.length}`;
+}
+
+async function loadBoard() {
+  try { board = await api("/api/board"); } catch (err) { return; }
+  drawBoard();
+}
+
+$("offers").addEventListener("click", async (event) => {
+  const button = event.target.closest(".use");
+  if (!button) return;
+  button.disabled = true;
+  try {
+    const { campaign } = await api("/api/board/use", { id: button.dataset.id });
+    await loadInfo();
+    $("campaign").value = campaign;
+    showBrief();
+    drawBoard();
+    guide("add", "Saved to your campaigns. Open the campaign page to join it and get its video and rules, then add that video here.");
+    $("add").scrollIntoView();
+  } catch (err) {
+    button.disabled = false;
+    guide("paid", err.message, "warn");
+  }
+});
+// Every control with data-setting is remembered by the Studio.
+function drawSettings() {
+  all("[data-setting]").forEach((field) => {
+    const value = info.settings[field.dataset.setting];
+    if (field.type === "checkbox") field.checked = value;
+    else field.value = value;
+  });
+  document.documentElement.dataset.look = info.settings.look;
+  const on = all("#style label:not([hidden])").filter((label) => label.querySelector("input").checked).map((label) => label.textContent.trim());
+  $("style-now").innerHTML = `Style: ${esc(on.join(", ") || "plain")}. <a href="#settings">Change it in Settings</a>`;
+}
+document.addEventListener("change", async (event) => {
+  const field = event.target;
+  if (!field.dataset.setting) return;
+  const value = field.type === "checkbox" ? field.checked : field.type === "number" ? Math.max(1, Math.min(15, Math.round(Number(field.value)) || 5)) : field.value;
+  try { info.settings = await api("/api/settings", { [field.dataset.setting]: value }); } catch (err) { /* keep the choice for this visit */ }
+  drawSettings();
+});
+// A real address (#settings), so the phone's back button leaves the page.
+function route() {
+  const open = location.hash === "#settings";
+  document.body.classList.toggle("in-settings", open);
+  $("settings").hidden = !open;
+  if (open) { drawAlertSettings(); scrollTo(0, 0); }
+}
+window.addEventListener("hashchange", route);
+["f-rate", "f-platform", "f-sort"].forEach((id) => $(id).addEventListener("change", drawBoard));
+$("more").addEventListener("click", () => { showAll = true; drawBoard(); });
+
+function drawAlerts() {
+  const kind = $("alert-filter").value;
+  const items = alerts.items.filter((item) => !kind || item.category === kind);
+  $("alert-list").innerHTML = items.map((item) => `
+    <li class="${item.read ? "" : "unread"}">${icon(ALERT_ICONS[item.category])}
+      <div>
+        <h3>${esc(item.title)}</h3>
+        <p class="small">${esc(item.body)}</p>
+        <p class="small">${esc(new Date(item.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}${item.url ? `. <a href="${esc(item.url)}" target="_blank" rel="noopener">Open campaign</a>` : ""}</p>
+      </div>
+    </li>`).join("") || `<li><span></span><p>Nothing here yet. New campaigns, budgets running out, finished clips and deadlines show up here.</p></li>`;
+}
+
+function drawAlertSettings() {
+  const names = Object.entries(alerts.categories);
+  $("alert-kinds").innerHTML = names.map(([id, name]) => `<label><input type="checkbox" data-kind="${esc(id)}" ${alerts.muted.includes(id) ? "" : "checked"} /> ${esc(name)}</label>`).join("");
+  $("alert-rate").value = String(alerts.min_rate);
+  $("alert-phone").checked = Boolean(alerts.topic);
+  $("alert-phone-help").hidden = !alerts.topic;
+  $("alert-phone-help").textContent = `Install the free ntfy app on your phone, tap +, and enter this name: ${alerts.topic}. Alerts then travel through ntfy.sh, a public service, so keep the name to yourself. Your computer has to be on with the Studio running.`;
+  // Browsers only allow this on the computer itself, not on a phone over Wi-Fi.
+  $("alert-desktop").hidden = !("Notification" in window) || !window.isSecureContext || Notification.permission === "granted";
+}
+
+async function loadAlerts() {
+  try { alerts = await api("/api/notifications"); } catch (err) { return; }
+  $("bell-count").textContent = alerts.unread || "";
+  const newest = alerts.items.length ? alerts.items[0].id : 0;
+  if (lastAlert !== null && "Notification" in window && Notification.permission === "granted") {
+    alerts.items.filter((item) => item.id > lastAlert).forEach((item) => {
+      const note = new Notification(item.title, { body: item.body, tag: "clip-" + item.id });
+      note.onclick = () => { window.focus(); if (item.url) window.open(item.url, "_blank", "noopener"); };
+    });
+  }
+  if (newest !== lastAlert && !$("alerts").hidden) drawAlerts();
+  lastAlert = newest;
+}
+
+$("bell").addEventListener("click", async () => {
+  $("alerts").hidden = !$("alerts").hidden;
+  if ($("alerts").hidden) return;
+  const names = Object.entries(alerts.categories);
+  $("alert-filter").innerHTML = `<option value="">Everything</option>` + names.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join("");
+  drawAlerts();
+  if (location.hash === "#settings") location.hash = "alerts";
+  $("alerts").scrollIntoView();
+  await api("/api/notifications", { read: true });
+  $("bell-count").textContent = "";
+});
+$("alert-filter").addEventListener("change", drawAlerts);
+$("alert-desktop").addEventListener("click", async () => { await Notification.requestPermission(); drawAlertSettings(); });
+$("alert-test").addEventListener("click", async () => {
+  await api("/api/notifications", { test: true });
+  await loadAlerts();
+  $("alert-test").innerHTML = icon("done") + "Sent. Look under Alerts" + (alerts.topic ? " and on your phone" : "");
+});
+$("settings").addEventListener("change", async (event) => {
+  if (event.target.dataset.setting) return;
+  alerts = await api("/api/notifications", {
+    muted: all("[data-kind]").filter((box) => !box.checked).map((box) => box.dataset.kind),
+    min_rate: Number($("alert-rate").value),
+    phone: $("alert-phone").checked,
+  });
+  drawAlertSettings();
+});
+
 async function start() {
-  guide("add", "Paste a link to an approved video, or choose a file from the inbox folder. Then press Find hooks.");
+  guide("paid", "Pick a campaign that pays, or go straight to Video if you already have one.");
+  await loadInfo();
+  drawSettings();
+  route();
+  showClips(info.latest_renders);
+  await Promise.all([loadBoard(), loadAlerts()]);
+  setInterval(loadBoard, 60000);
+  setInterval(loadAlerts, 20000);
+  // A phone that wakes up, or a laptop back online, should not wait for the next round.
+  const again = () => { if (!document.hidden) { loadBoard(); loadAlerts(); } };
+  window.addEventListener("online", again);
+  document.addEventListener("visibilitychange", again);
+}
+
+async function loadInfo() {
   info = await api("/api/info");
   $("inbox").innerHTML = `<option value="">${info.inbox_files.length ? "Choose a file" : "The inbox folder is empty"}</option>` +
     info.inbox_files.map((f) => `<option value="${esc(f.path)}">${esc(f.name)} (${f.size_mb} MB)</option>`).join("");
@@ -672,15 +999,14 @@ async function start() {
     }).join("");
   $("phone-open").hidden = info.on_phone;
   $("hw").hidden = !info.videotoolbox;
-  if (!info.face_finder) $("layout").querySelector("[value=auto_speaker]").textContent += " (needs mediapipe, see System check)";
+  $("layout").querySelector("[value=auto_speaker]").textContent = "Follow the speaker" + (info.face_finder ? "" : " (needs mediapipe, see Settings)");
   $("system").innerHTML = [
     ["Banner and captions", info.pillow, "pillow"],
     ["Follow the speaker" + (info.face_finder ? " with " + info.face_finder : ""), info.face_finder, "mediapipe"],
     ["Speech to text, only for videos without subtitles", info.mlx_whisper || info.faster_whisper, info.mac ? "mlx-whisper" : "faster-whisper"],
   ].map(([name, ok, tool]) => `<li class="path">${ok ? "Ready" : "Not installed"}: ${esc(name)}${ok ? "" : `. Install with: ${esc(info.pip)} ${tool}`}</li>`).join("");
-  showClips(info.latest_renders);
 }
-start().catch((err) => guide("add", err.message, "warn"));
+start().catch((err) => guide("paid", err.message, "warn"));
 </script>
 </body>
 </html>
@@ -712,6 +1038,15 @@ def _lan_address() -> str:
         return probe.getsockname()[0]
 
 
+def _check_settings(wish: dict[str, Any]) -> dict[str, Any]:
+    """Return the settings unchanged, or raise ValueError for an unknown name or value."""
+    for name, value in wish.items():
+        known = name in SETTINGS and type(value) is type(SETTINGS[name])
+        if not known or (name == "look" and value not in LOOKS):
+            raise ValueError(f"unknown setting {name}={value!r}"[:200])
+    return wish
+
+
 class StudioServer(ThreadingHTTPServer):
     """HTTP server that can require a key from every visitor."""
 
@@ -736,6 +1071,24 @@ class StudioState:
         self.sessions: dict[str, dict[str, Any]] = {}
         self.jobs: dict[str, dict[str, Any]] = {}
         self.phone_server: Optional[StudioServer] = None
+        self.notifier = Notifier(self.work_dir / "notifications.json")
+        self.board = Board(self.root, self.notifier)
+        self.settings_path = self.work_dir / "settings.json"
+        self.settings = dict(SETTINGS)
+        if self.settings_path.is_file():
+            try:
+                saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                self.settings.update(_check_settings(saved))
+            except (ValueError, AttributeError):
+                print(f"{self.settings_path} was damaged, so the Studio uses its defaults.")
+
+    def change_settings(self, wish: dict[str, Any]) -> dict[str, Any]:
+        """Remember the user's choices and return all of them."""
+        _check_settings(wish)
+        with self.lock:
+            self.settings.update(wish)
+            self.settings_path.write_text(json.dumps(self.settings, indent=1), encoding="utf-8")
+            return dict(self.settings)
 
     def open_phone_access(self, handler: type[BaseHTTPRequestHandler]) -> str:
         """Serve the Studio on the local network behind a random key and return the link."""
@@ -893,7 +1246,10 @@ def _make_handler(state: StudioState):
                 self._send_json(403, {"error": "Open the link shown in the Studio on your computer."})
                 return
             if parsed.path in {"/", "/index.html"}:
-                self._send_bytes("text/html; charset=utf-8", _STUDIO_HTML.encode("utf-8"))
+                # The look is part of the page itself, so a dark room never gets a white flash.
+                look = f'<html lang="en" data-look="{state.settings["look"]}">'
+                page = _STUDIO_HTML.replace('<html lang="en">', look, 1)
+                self._send_bytes("text/html; charset=utf-8", page.encode("utf-8"))
                 return
 
             if parsed.path == "/api/info":
@@ -902,19 +1258,35 @@ def _make_handler(state: StudioState):
                     {
                         "mac": sys.platform == "darwin",
                         "pip": f"{sys.executable} -m pip install",
+                        "settings": state.settings,
                         "on_phone": key is not None,
                         "videotoolbox": has_videotoolbox(),
                         "pillow": has_pillow(),
                         "face_finder": face_backend(),
                         "mlx_whisper": has_mlx_whisper(),
                         "faster_whisper": has_faster_whisper(),
-                        "campaigns": [
-                            c.to_dict() for c in load_campaigns(state.data_dir / "campaigns.csv")
-                        ],
+                        "campaigns": [c.to_dict() for c in state.board.campaigns()],
                         "inbox_files": state.list_inbox(),
                         "latest_renders": state.latest_renders(),
                     },
                 )
+                return
+
+            if parsed.path == "/api/board":
+                board = state.board
+                self._send_json(
+                    200,
+                    {
+                        "updated": board.state["updated"],
+                        "offers": board.state["offers"],
+                        "problem": board.problem,
+                        "site": SITE,
+                    },
+                )
+                return
+
+            if parsed.path == "/api/notifications":
+                self._send_json(200, state.notifier.view())
                 return
 
             if parsed.path.startswith("/api/job/"):
@@ -961,6 +1333,9 @@ def _make_handler(state: StudioState):
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             if not self._allowed():
+                # Closing with unread data resets the connection on Windows and loses this answer.
+                length = self.headers.get("Content-Length", "0")
+                self.rfile.read(min(int(length), 65_536) if length.isdigit() else 0)
                 self._send_json(403, {"error": "Open the link shown in the Studio on your computer."})
                 return
             try:
@@ -974,6 +1349,33 @@ def _make_handler(state: StudioState):
                     self._send_json(200, {"url": state.open_phone_access(Handler)})
                 except OSError as exc:
                     self._send_json(503, {"error": f"This computer is not on a network ({exc})."})
+                return
+
+            if path == "/api/board/use":
+                self._send_json(200, {"campaign": state.board.use(str(body.get("id", "")))})
+                return
+
+            if path == "/api/settings":
+                self._send_json(200, state.change_settings(body))
+                return
+
+            if path == "/api/notifications":
+                state.notifier.change(body)
+                self._send_json(200, state.notifier.view())
+                return
+
+            if path == "/api/posted":
+                title, url = str(body.get("title", ""))[:120], str(body.get("url", ""))
+                url = url if url.startswith("https://") else ""
+                now = time.time()
+                state.notifier.remind(
+                    now + 20 * 60,
+                    "deadline",
+                    f"10 minutes left to submit: {title}",
+                    "Paste the post's link on the campaign page. Late links are not accepted.",
+                    url,
+                )
+                self._send_json(200, {"submit_by": now + 30 * 60})
                 return
 
             if path == "/api/analyze":
@@ -990,8 +1392,7 @@ def _make_handler(state: StudioState):
                 use_ollama = bool(body.get("ollama", False))
                 campaign = None
                 if body.get("campaign"):
-                    campaigns = load_campaigns(state.data_dir / "campaigns.csv")
-                    campaign = find_campaign(campaigns, str(body["campaign"]))
+                    campaign = find_campaign(state.board.campaigns(), str(body["campaign"]))
                 min_sec, max_sec = clip_limits(campaign)
                 session_id = uuid.uuid4().hex[:10]
                 job_id = state.new_job("Ingesting source video...")
@@ -1108,6 +1509,7 @@ def _make_handler(state: StudioState):
                             ).to_dict()
                             if campaign is not None:
                                 item["post_caption"] = post_caption(banner_text or cand.suggested_title, campaign)
+                                item["campaign_url"] = campaign.url
                             rendered_items.append(item)
 
                         kit = {
@@ -1126,8 +1528,11 @@ def _make_handler(state: StudioState):
                             f"Rendered {len(rendered_items)} short(s) -> {out_dir}",
                             {"rendered": rendered_items, "output_dir": str(out_dir)},
                         )
+                        ready = "1 clip is ready" if len(picks) == 1 else f"{len(picks)} clips are ready"
+                        state.notifier.add("clip", ready, f"From {ingest.video_path.name}.")
                     except Exception as exc:
                         state.update_job(job_id, "error", str(exc))
+                        state.notifier.add("clip", "Rendering failed", str(exc)[:300])
 
                 threading.Thread(target=_run_render, daemon=True).start()
                 self._send_json(202, {"job_id": job_id})
@@ -1152,6 +1557,7 @@ def start_studio(root: Path, port: int = 8787, open_browser: bool = True) -> Non
     print(f"Clipping Engine Studio running at {url}")
     print(f"Drop raw approved MP4s into: {state.inbox_dir}")
     print("Press Ctrl+C to stop.")
+    threading.Thread(target=state.board.keep_fresh, daemon=True).start()
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

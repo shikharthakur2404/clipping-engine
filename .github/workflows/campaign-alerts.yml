@@ -1,0 +1,34 @@
+name: Campaign alerts
+
+# Free cloud watcher: reads the public campaign list twice an hour and pushes new campaigns to your
+# phone, even while your computer is off. It does nothing until the repository has a secret called
+# NTFY_TOPIC. GitHub only runs schedules from the default branch. See "Alerts" in the README.
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: campaign-alerts
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+    steps:
+      - uses: actions/checkout@v7
+        if: env.NTFY_TOPIC != ''
+      # Remembers which campaigns were already announced.
+      - uses: actions/cache@v6
+        if: env.NTFY_TOPIC != ''
+        with:
+          path: work
+          key: campaign-board-${{ github.run_id }}
+          restore-keys: campaign-board-
+      - name: Look for new campaigns
+        if: env.NTFY_TOPIC != ''
+        run: PYTHONPATH=src python3 -m clipping_engine.cli campaigns

@@ -10,9 +10,31 @@ Zero-budget local pipeline for turning approved long-form campaign videos (Vyro 
 | **Windows** | Double-click `Launch Clipping Studio.bat`. It checks your tools first and names anything missing. |
 | **iPhone / Android** | Start the Studio on your computer, press **Use on your phone**, and open that link on the phone (same Wi-Fi). The computer renders; the phone picks, trims, previews and saves. |
 
-The Studio walks through four steps: Add video, Pick hooks, Render, Save and post. The step to do now is lit up, with a line that says what to press next.
+The Studio walks through five steps: Campaign, Video, Hooks, Render, Post. The step to do now is lit up, with a line that says what to press next. **Settings** holds colors (with a warm, dim Night look), alerts, clip style and a system check.
 
 Phones can only connect after you press that button, and only with the key in the link. They can use links and `inbox/` files, not other files on your computer.
+
+## Paid Campaigns and Alerts
+
+The **Campaign** step lists open paid campaigns from Content Rewards and updates itself every half hour. Offline, it keeps the last list and refreshes within about a minute of being back online. **Use it** adds a campaign to `data/campaigns.csv`, and its live budget is followed from then on. In a terminal: `clipengine campaigns`.
+
+Vyro is not read automatically, because its clipper rules ban automation and threaten a permanent ban. Use Vyro's own email or Discord alerts instead.
+
+| Alert | When |
+| :--- | :--- |
+| New campaigns | A campaign appears that pays at least what you set, or one of yours opens again |
+| Budgets and status | One of yours drops below 40% of its budget, or stops |
+| Finished clips | A render is done or failed |
+| Deadlines | 10 minutes before Content Rewards' 30-minute limit, after you press **I posted it** |
+
+**On your phone:** turn on *Also send alerts to my phone* in Settings and follow the note there. It uses the free [ntfy](https://ntfy.sh) app. Alerts then travel through ntfy.sh, a public service, so keep the name it shows to yourself.
+
+**With your computer off (free):** `.github/workflows/campaign-alerts.yml` checks for new campaigns twice an hour on GitHub's servers.
+1. It has to be on your repository's default branch.
+2. Add a repository secret `NTFY_TOPIC` with the name from Settings.
+3. Enable workflows on the Actions tab and run **Campaign alerts** once. The first run only learns what is already there.
+
+Then switch off *New campaigns* in the Studio, or you get each one twice. GitHub pauses schedules in repositories without activity for 60 days.
 
 ## Core Stack (€0)
 - **Required:** `ffmpeg`, `ffprobe`, `yt-dlp`, and Python 3.9+ with Pillow (`pip install pillow`). Mac: `brew install ffmpeg yt-dlp`. Windows: `winget install Gyan.FFmpeg yt-dlp.yt-dlp`.
@@ -64,6 +86,7 @@ Outputs are written to `output/<slug>/`:
 | `min_sec`, `max_sec` | `20`, `45` | Clip selection and the compliance check. Silence cuts never go below the minimum. |
 | `required_hashtags` | `#ad #brand` | Post text |
 | `credit_note` | `Credit @creator` | Post text |
+| `campaign_url` | Content Rewards link | Live budget and status |
 | `pool_remaining_pct` | `35` | Warns below 40 |
 
 **`data/metrics.csv`** feeds `learn`. Put the clip's `reasons` tags from `publish_kit.json` into `hook_type`, separated by semicolons. `learn` compares views and payout per tag and saves multipliers between 0.5 and 1.5 to `data/hook_weights.json`, which `run`, `studio` and `watch` then use. A tag needs at least 3 posted clips before its weight moves.
