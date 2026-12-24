@@ -143,6 +143,7 @@ h1 { margin: 0; font-size: 1.15rem; letter-spacing: -0.01em; }
 h2 { margin: 0 0 16px; font-size: 1.6rem; line-height: 1.2; letter-spacing: -0.02em; }
 h3 { margin: 0; font-size: 1rem; line-height: 1.35; }
 p { margin: 0; }
+h3, p { overflow-wrap: anywhere; } /* one long word must not widen a small phone's page */
 section { padding: 28px 0; border-bottom: 1px solid var(--border); }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .small { font-size: 0.875rem; color: var(--muted); }
@@ -285,6 +286,7 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
   .banner-field, .tags { grid-column: 1 / -1; }
   #find, #go { width: 100%; }
 }
+@media (max-width: 350px) { .steps { gap: 0; } .steps a { padding: 0 6px; font-size: 0.85rem; } }
 @media (prefers-reduced-motion: reduce) { #hint.wait .icon { animation: none; } }
 </style>
 </head>
