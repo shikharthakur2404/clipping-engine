@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "7,37 * * * *"
   workflow_dispatch:
+    inputs:
+      test:
+        description: Also send a test alert to your phone
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,4 +36,4 @@ jobs:
           restore-keys: campaign-board-
       - name: Look for new campaigns
         if: env.NTFY_TOPIC != ''
-        run: PYTHONPATH=src python3 -m clipping_engine.cli campaigns
+        run: PYTHONPATH=src python3 -m clipping_engine.cli campaigns ${{ inputs.test && '--test-alert' || '' }}

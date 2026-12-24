@@ -32,7 +32,7 @@ Vyro is not read automatically, because its clipper rules ban automation and thr
 **With your computer off (free):** `.github/workflows/campaign-alerts.yml` checks for new campaigns twice an hour on GitHub's servers.
 1. It has to be on your repository's default branch.
 2. Add a repository secret `NTFY_TOPIC` with the name from Settings.
-3. Enable workflows on the Actions tab and run **Campaign alerts** once. The first run only learns what is already there.
+3. Enable workflows on the Actions tab and run **Campaign alerts** once, with the test box ticked to see an alert arrive. The first run only learns which campaigns are already there.
 
 Then switch off *New campaigns* in the Studio, or you get each one twice. GitHub pauses schedules in repositories without activity for 60 days.
 

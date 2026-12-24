@@ -27,6 +27,7 @@ class Notifier:
     def __init__(self, path: Path, secret_topic: str = "") -> None:
         self.path = path
         self.secret_topic = secret_topic  # from the environment, so never written to disk
+        self.failed_pushes = 0
         self.lock = threading.Lock()
         self.data: dict[str, Any] = {
             "items": [],
@@ -83,6 +84,7 @@ class Notifier:
         try:
             urllib.request.urlopen(request, timeout=10).close()
         except OSError as exc:  # the notification is still in the Studio's list
+            self.failed_pushes += 1
             print(f"Could not push to the phone: {exc}")
 
     def remind(self, at: float, category: str, title: str, body: str, url: str = "") -> None:

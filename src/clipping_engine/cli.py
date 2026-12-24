@@ -248,6 +248,8 @@ def _cmd_campaigns(args: argparse.Namespace) -> int:
         print(f"Could not update the campaign list: {exc}", file=sys.stderr)
         if not board.state["offers"]:
             return 1
+    if args.test_alert:
+        board.notifier.change({"test": True})
     offers = [
         o
         for o in board.state["offers"]
@@ -261,7 +263,8 @@ def _cmd_campaigns(args: argparse.Namespace) -> int:
             f"{o['rate_usd']:7.2f} {o['left_usd'] or 0:10,.0f} {o['clippers']:8d} "
             f"{o['left_per_clipper'] or 0:10,.0f}  {o['name']}{note}"
         )
-    return 0
+    # In the cloud nobody reads this output. Failing keeps the old memory, so the next run retries.
+    return 1 if board.notifier.secret_topic and board.notifier.failed_pushes else 0
 
 
 def _cmd_learn(_args: argparse.Namespace) -> int:
@@ -304,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cam = sub.add_parser("campaigns", help="List open paid campaigns, best room first.")
     p_cam.add_argument("--min-rate", type=float, default=1.0, help="Lowest pay per 1,000 views.")
     p_cam.add_argument("--top-n", type=int, default=15)
+    p_cam.add_argument("--test-alert", action="store_true", help="Also send a test alert.")
     p_cam.add_argument("--workdir", help="Override project work root.")
     p_cam.set_defaults(func=_cmd_campaigns)
 

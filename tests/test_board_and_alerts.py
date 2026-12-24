@@ -361,6 +361,24 @@ def test_campaigns_command_lists_the_best_room_first(
     assert pushed == [("secret-topic", "New: Good One")]
     assert "secret-topic" not in (root / "work" / "notifications.json").read_text(encoding="utf-8")
 
+    assert cli.main([*args, "--test-alert"]) == 0
+    assert pushed[-1] == ("secret-topic", "Test alert")
+
     site.error = urllib.error.URLError("no connection")
     assert cli.main(args) == 0  # still lists the saved campaigns
     assert "Could not update" in capsys.readouterr().err
+
+
+def test_a_failed_push_fails_the_cloud_job_so_it_retries(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Site(monkeypatch, PAGE)
+
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(notify.NTFY_URL, 429, "Too Many Requests", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    args = ["campaigns", "--workdir", str(root), "--test-alert"]
+    assert cli.main(args) == 0  # on the computer the alert is still in the Studio's list
+    monkeypatch.setenv("NTFY_TOPIC", "secret-topic")
+    assert cli.main(args) == 1
