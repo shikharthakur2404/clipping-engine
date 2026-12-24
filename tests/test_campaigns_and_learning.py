@@ -43,7 +43,7 @@ def test_active_campaigns_carry_their_brief(tmp_path: Path) -> None:
     assert (acme.min_sec, acme.max_sec) == (15.0, 45.0)
     assert acme.required_hashtags == ["#ad", "#acme", "#fyp"]
     assert len(acme.warnings) == 1 and "25%" in acme.warnings[0]
-    assert post_caption("My hook", acme) == "My hook\nCredit @acme\n#ad #acme #fyp"
+    assert post_caption("My hook", acme) == "#ad My hook\nCredit @acme\n#acme #fyp"
 
 
 def test_pool_warning_starts_below_forty(tmp_path: Path) -> None:
@@ -181,7 +181,8 @@ def test_run_applies_the_campaign_to_clip_and_publish_kit(tmp_path: Path, capsys
     )
     clip = kit["rendered_clips"][0]
     assert kit["campaign"]["required_hashtags"] == ["#ad", "#acme"]
-    assert clip["post_caption"].endswith("Credit @acme\n#ad #acme")
+    assert clip["post_caption"].startswith("#ad ")
+    assert clip["post_caption"].endswith("Credit @acme\n#acme")
     assert 9.0 <= clip["duration"] <= 12.0
     assert clip["compliance"]["passed"] is True
     window = next(c for c in clip["compliance"]["checks"] if c["name"] == "duration_window")

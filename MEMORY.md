@@ -29,13 +29,13 @@
 ## 4. Roles & Division of Labor
 - **Shikhar (Engineering / Automation — 6 hrs/wk):**
   - Maintain `clipping-engine` CLI (`yt-dlp` ingest, caption/Whisper transcription, scene detection, deterministic hook ranking, 9:16 vertical crop + burned-in bold subtitles + loudness normalization).
-  - Run `clipengine learn` weekly to turn `data/metrics.csv` into hook weights (`data/hook_weights.json`).
+  - Hook weights (`data/hook_weights.json`) update by themselves when results are saved in the Studio. Run `clipengine learn` only after editing `data/metrics.csv` by hand.
   - Zero manual video editing grind; zero cash outlay.
 - **Mád (Operations / Distribution — 6 hrs/wk):**
   - Create & verify Vyro.com + Whop Content Rewards + TikTok/IG/YouTube Shorts accounts.
   - Fill `data/campaigns.csv` daily with approved footage links, CPM rates, caps, and remaining pool status.
   - Pick top 3 AI-ranked clips per source video, polish the first 2–3 seconds in CapCut/DaVinci Free (add visual pattern interrupt, verify captions), upload natively to TikTok/Reels/Shorts, submit post URLs into Vyro/Whop tracking.
-  - Update `data/metrics.csv` every Sunday. Copy each clip's `reasons` tags into `hook_type`, separated by semicolons, so `learn` can use them.
+  - Press **I posted it** in the Studio right after posting, and every Sunday enter views and payout on the **Results** page. That writes `data/metrics.csv`.
 
 ## 5. Environment Telemetry (Verified 2026-12-18)
 - **OS:** macOS
@@ -95,3 +95,32 @@
   - **Verified on macOS (`h264_videotoolbox`, FFmpeg 9.0.2):** Merged `clipping-engine#1` (`v0.3.0`). Confirmed `h264_videotoolbox` and `libx264` produce identical yuv/bt709 luma (`58` unvignetted center, `44` vignette corner); updated `test_progress_bar_grows_and_vignette_darkens_only_the_corners` in `tests/test_render_polish.py` to assert against an unvignetted baseline render rather than a hardcoded FFmpeg 9.1 pixel value. `pytest` (`73 passed`) and `clipping_engine.cli doctor` (`exit 0`, `h264_videotoolbox (M1 HW) OK`) pass on `/usr/bin/python3`.
   - **Not verified yet:** M1 render timing and `--layout auto_speaker` on real footage with optional CV/Whisper deps installed; Safari and a physical iPhone or Android over Wi-Fi; Ollama with the real model (tested against a stand-in server); the loudness-spike threshold on real campaign audio; a speaker change inside one continuous real shot (tested with synthetic faces).
   - **Next Action:** Run one `--layout auto_speaker` render on real footage, open the Studio from a phone, and log ≥ 10 posted clips to unlock `learn` weights (Day 7 gate).
+- **2026-12-24 (Session 5 — v0.4 Live Campaign Board, Alerts, Settings & Market Check):**
+  - Shipped **`clipping-engine v0.4.0`** on branch `feat/campaign-board` (builds on the v0.3 pull request):
+    - `board.py` (new): open campaigns from Content Rewards' two public Discover pages (allowed by robots.txt, not forbidden by its terms), every 30 minutes, with the last list kept offline. New campaigns are missing from the clipping page, so both pages are needed. `clipengine campaigns` prints the list.
+    - `notify.py` (new): four alert categories with switches, a minimum pay filter, reminders that survive a restart, and optional phone push through ntfy.
+    - `studio.py`: Campaign step, Alerts list, Settings page (`#settings`), calm light/dark/night colors, remembered choices in `work/settings.json`, and an "I posted it" button that warns before the 30-minute submission limit.
+    - `.github/workflows/campaign-alerts.yml` (new): free cloud watcher. Off until the `NTFY_TOPIC` secret exists and the file is on the default branch.
+  - **Decision: never read Vyro automatically.** Its clipper rules ban automation and threaten a permanent ban, which would cost the account that earns.
+  - Market check in `CLIPPING_DEEP_RESEARCH.md` section 7. Key point: a typical approved campaign clip earns about $7 after fees, while a client pays roughly $25 to $50 per clip.
+- **2026-12-24 (Session 6 — v0.5 Helper, Clients, Results & Security):**
+  - Shipped **`clipping-engine v0.5.0`** on branch `feat/campaign-board`:
+    - `helper.py` (new): lists what to do next, answers typed questions from our own data (typos are repaired) and makes clips on request. Fixed rules, no AI needed. Ollama may only pick the topic of a question no rule matches.
+    - Automatic clips: a switch in Settings makes clips from every new inbox video and sends an alert. One video at a time, because two would not fit in 8 GB.
+    - `brand.py`, `review.py` (new): client looks (logo, colors, font, `--client`) and a review zip for clients. Logos sit at y=420 or y=1230, because apps cover the top edge.
+    - `ledger.py` (new): the check before posting, "I posted it" with undo, and the Results page that writes `data/metrics.csv` and updates hook weights.
+  - **Decision: `data/campaigns.csv` and `data/metrics.csv` are no longer in Git.** The repository is public and they now hold real earnings. Templates are `data/*.example.csv`. **After pulling this version, check that your own two files are still there. If Git refuses the pull because you changed them, copy them somewhere safe first.**
+  - Security: an independent review found three holes, all confirmed by attack tests and closed: the helper could open videos outside the inbox, the phone key was guessable because one request could carry 300,000 guesses, and on Windows a website could make the Studio contact another computer. Also new: strict page rules (CSP by script hash), a switch that ends phone access, clips without source metadata, no playlists disguised as videos, and the cloud job pinned to exact commits.
+  - **Rule for new Studio routes:** a path from a request goes through `may_open()` or `is_allowed_video()` before anything touches the disk.
+  - Cloud alerts are on for the fork `sidd-24/clipping-engine`: a real run on GitHub succeeded and its test alert reached ntfy.sh.
+  - Campaigns that look like gambling (casino, slots, "rips") get a warning, no alert, and are never suggested.
+  - Fixed: opening Settings directly showed no alert choices, and changing one then reset the others.
+  - What platforms allow to be automated: `CLIPPING_DEEP_RESEARCH.md` section 7. New since November 2: free, public YouTube uploads through one's own API project.
+- **2026-12-24 (Session 7 — v0.6 Client Channels):**
+  - Shipped **`clipping-engine v0.6.0`** on branch `feat/campaign-board`:
+    - `channels.py` (new): watches clients' YouTube channels through the public feed. New videos become clips in the client's look, a review page and an alert, without anyone pressing a button.
+    - The same happens with files in `inbox/<client>/`. **Prefer this way:** YouTube's terms do not allow downloads without its own permission, even when the client agrees.
+    - Clips that mention a client's unwanted words are left out. The Post step has a menu with the last 20 videos.
+  - **Fixed: subtitles from links were always English.** A German video got YouTube's English translation burned in. Links now use the language that is spoken.
+  - Fixed: videos without subtitles got a banner that said "Clip 1", and a new file with an old name reused the old transcript.
+  - Tested with a stand-in for YouTube and with real channel feeds. **A real download from YouTube was not tested.**

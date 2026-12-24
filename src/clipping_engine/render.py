@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from clipping_engine.brand import PLAIN, Brand, logo_spot
 from clipping_engine.jumps import (
     compacted_duration,
     detect_speech_ranges,
@@ -249,6 +250,7 @@ def render_clip(
     vignette: bool = False,
     scene_cuts: Optional[list[float]] = None,
     min_duration: float = 0.0,
+    brand: Brand = PLAIN,
 ) -> RenderedClip:
     """Render a mastered 1080x1920 H.264/AAC MP4 with optional jump-cuts & burned overlays.
 
@@ -299,7 +301,7 @@ def render_clip(
         encoding="utf-8",
     )
 
-    banner_label = hook_banner_text if hook_banner_text is not None else candidate.suggested_title
+    banner_label = hook_banner_text if hook_banner_text is not None else candidate.banner
     # Pillow first, so captions look the same whether or not this ffmpeg has libass.
     use_pillow_caps = burn_captions and has_pillow()
     use_libass = (
@@ -320,7 +322,7 @@ def render_clip(
     with tempfile.TemporaryDirectory(prefix=f"clip_{stem}_") as tmp:
         tmp_dir = Path(tmp)
         banner_png = (
-            render_hook_banner_png(banner_label, tmp_dir / "hook_banner.png")
+            render_hook_banner_png(banner_label, tmp_dir / "hook_banner.png", brand)
             if use_pillow_banner
             else None
         )
@@ -332,6 +334,7 @@ def render_clip(
                 words_per_chunk=3,
                 is_relative=did_jump,
                 clip_start=0.0 if did_jump else candidate.start,
+                brand=brand,
             )
             if use_pillow_caps
             else None
@@ -346,10 +349,15 @@ def render_clip(
             str(source_video),
         ]
         vignette_idx: Optional[int] = None
+        logo_idx: Optional[int] = None
         banner_idx: Optional[int] = None
         cap_idx: Optional[int] = None
         next_idx = 1
 
+        if brand.logo and Path(brand.logo).is_file():
+            inputs.extend(["-i", brand.logo])
+            logo_idx = next_idx
+            next_idx += 1
         if vignette and has_pillow():
             inputs.extend(["-i", str(render_vignette_png(tmp_dir / "vignette.png"))])
             vignette_idx = next_idx
@@ -429,6 +437,10 @@ def render_clip(
         if vignette_idx is not None:
             fc_parts.append(f"{cur_v}[{vignette_idx}:v]overlay[vvig]")
             cur_v = "[vvig]"
+        if logo_idx is not None:
+            x, y = logo_spot(brand)
+            fc_parts.append(f"{cur_v}[{logo_idx}:v]overlay={x}:{y}[vlogo]")
+            cur_v = "[vlogo]"
         if use_libass:
             escaped_ass = str(ass_path.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
             fc_parts.append(f"{cur_v}subtitles=filename='{escaped_ass}'[vsub]")
@@ -465,12 +477,15 @@ def render_clip(
             graph_file = tmp_dir / "graph.txt"
             graph_file.write_text(filter_complex, encoding="utf-8")
             graph_args = ["-/filter_complex", str(graph_file)]
+        finish = ["-t", f"{final_duration:.3f}", "-movflags", "+faststart"]
+        # Phone videos carry the place they were filmed. That must not end up in a public clip.
+        finish += ["-map_metadata", "-1", "-map_chapters", "-1", str(mp4_path)]
         cmd = ["ffmpeg", "-y", *inputs, *graph_args, "-map", cur_v]
         if audio_src is not None:
             cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
         else:
             cmd.append("-an")
-        cmd.extend([*enc_args, "-t", f"{final_duration:.3f}", "-movflags", "+faststart", str(mp4_path)])
+        cmd.extend([*enc_args, *finish])
 
         try:
             _run_ffmpeg_encode(cmd, mp4_path.name)
@@ -483,7 +498,7 @@ def render_clip(
                     sw_cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
                 else:
                     sw_cmd.append("-an")
-                sw_cmd.extend([*sw_args, "-t", f"{final_duration:.3f}", "-movflags", "+faststart", str(mp4_path)])
+                sw_cmd.extend([*sw_args, *finish])
                 _run_ffmpeg_encode(sw_cmd, f"{mp4_path.name}-sw-fallback")
             else:
                 raise

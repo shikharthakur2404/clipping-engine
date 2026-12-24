@@ -53,6 +53,11 @@ class ClipCandidate:
     def duration(self) -> float:
         return round(self.end - self.start, 2)
 
+    @property
+    def banner(self) -> str:
+        """The text to show on the clip. Without subtitles the title is only a placeholder like "Clip 1"."""
+        return self.suggested_title if self.hook_text else ""
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["duration"] = self.duration

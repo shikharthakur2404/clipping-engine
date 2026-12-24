@@ -12,6 +12,10 @@ from typing import Any, Optional
 from clipping_engine.sheets import parse_number, read_rows
 
 _INACTIVE_STATUSES = {"", "template", "closed"}
+# Bavaria's media authority wants the label at the very start of the text and, for German channels,
+# in German: https://www.blm.de/files/pdf2/251016_blm_obacht_ausgabe05-v251017.pdf (page 3).
+GERMAN_AD_LABEL = re.compile(r"[^\w#]*#?(anzeige|werbung)\b", re.I)
+AD_LABEL = re.compile(r"[^\w#]*(#?(anzeige|werbung)|#(ad|sponsored|paidpartnership))\b", re.I)
 MIN_POOL_PCT = 40.0
 
 
@@ -28,6 +32,7 @@ class Campaign:
     credit_note: str
     brief_rules: str
     warnings: list[str]
+    url: str = ""  # the campaign's own page
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -42,14 +47,25 @@ def _number(row: dict[str, str], column: str, warnings: list[str]) -> Optional[f
         return None
 
 
-def load_campaigns(csv_path: Path) -> list[Campaign]:
-    """Return the active campaigns, skipping template and closed rows."""
+def load_campaigns(
+    csv_path: Path, live: Optional[dict[str, dict[str, Any]]] = None
+) -> list[Campaign]:
+    """Return the active campaigns, skipping template and closed rows.
+
+    ``live`` maps campaign pages to their current budget and status, which beat the typed-in ones.
+    """
     campaigns: list[Campaign] = []
     for _line, row in read_rows(csv_path):
         if row.get("status", "").lower() in _INACTIVE_STATUSES:
             continue
         warnings: list[str] = []
+        links = (row.get("campaign_url", ""), row.get("source_url_or_path", ""))
+        url = next((link for link in links if "/campaigns/" in link), "")
+        now = (live or {}).get(url, {})
         pool = _number(row, "pool_remaining_pct", warnings)
+        pool = now.get("left_pct", pool)
+        if not now.get("open", True):
+            warnings.append("It has stopped accepting clips, so new posts earn nothing.")
         if pool is not None and pool < MIN_POOL_PCT:
             warnings.append(
                 f"Only {pool:g}% of the pool is left (under {MIN_POOL_PCT:g}%): "
@@ -73,6 +89,7 @@ def load_campaigns(csv_path: Path) -> list[Campaign]:
                 credit_note=row.get("credit_note", ""),
                 brief_rules=row.get("brief_rules", ""),
                 warnings=warnings,
+                url=url,
             )
         )
     return campaigns
@@ -103,11 +120,12 @@ def clip_limits(campaign: Optional[Campaign]) -> tuple[float, float]:
     return low, high
 
 
-def post_caption(title: str, campaign: Campaign) -> str:
-    """Return ready-to-paste post text with the brief's credit line and hashtags."""
-    return "\n".join(
-        part for part in (title, campaign.credit_note, " ".join(campaign.required_hashtags)) if part
-    )
+def post_caption(title: str, campaign: Campaign, label: str = "#ad") -> str:
+    """Return ready-to-paste post text: the ad label first, then title, credit line and hashtags."""
+    used = label.lower().split()
+    tags = " ".join(tag for tag in campaign.required_hashtags if tag.lower() not in used)
+    parts = (f"{label} {title}".strip(), campaign.credit_note, tags)
+    return "\n".join(part for part in parts if part)
 
 
 @dataclass(frozen=True)

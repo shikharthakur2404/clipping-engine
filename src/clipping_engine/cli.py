@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 from typing import Optional
 
 from clipping_engine import __version__
+from clipping_engine.board import Board
+from clipping_engine.brand import PLAIN, load_brands
 from clipping_engine.compliance import (
     audit_rendered_clip,
     clip_limits,
     find_campaign,
-    load_campaigns,
     post_caption,
 )
 from clipping_engine.feedback import (
@@ -24,7 +26,8 @@ from clipping_engine.feedback import (
     save_hook_weights,
 )
 from clipping_engine.hooks import HOOK_TAGS, OLLAMA_MODEL, has_ollama_model, select_clips
-from clipping_engine.ingest import ingest_source, probe_video
+from clipping_engine.ingest import ingest_source, probe_video, slugify
+from clipping_engine.notify import Notifier
 from clipping_engine.overlays import has_pillow
 from clipping_engine.render import (
     LAYOUTS,
@@ -41,6 +44,12 @@ from clipping_engine.watcher import watch_inbox
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def _board(root: Path) -> Board:
+    # NTFY_TOPIC is set by the cloud watcher in .github/workflows.
+    topic = os.environ.get("NTFY_TOPIC", "")
+    return Board(root, Notifier(root / "work" / "notifications.json", secret_topic=topic))
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -96,13 +105,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
     campaign = None
     if args.campaign is not None:
         try:
-            campaign = find_campaign(load_campaigns(root / "data" / "campaigns.csv"), args.campaign)
+            campaign = find_campaign(_board(root).campaigns(), args.campaign)
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return 2
         print(f"Campaign: {campaign.name}")
         for warning in campaign.warnings:
             print(f"  Warning: {warning}")
+    brand = PLAIN
+    if args.client is not None:
+        brands = load_brands(root)
+        if slugify(args.client) not in brands:
+            known = ", ".join(b.name for b in brands.values()) or "none yet"
+            print(f"No client '{args.client}'. Saved in the Studio: {known}", file=sys.stderr)
+            return 2
+        brand = brands[slugify(args.client)]
     min_sec, max_sec = clip_limits(campaign)
     min_sec = args.min_sec if args.min_sec is not None else min_sec
     max_sec = args.max_sec if args.max_sec is not None else max_sec
@@ -150,7 +167,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     for cand in candidates:
         if args.dry_run:
             continue
-        banner_text = args.hook_text if args.hook_text is not None else cand.suggested_title
+        banner_text = args.hook_text if args.hook_text is not None else cand.banner
         clip = render_clip(
             source_video=ingest.video_path,
             candidate=cand,
@@ -168,6 +185,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             vignette=args.vignette,
             scene_cuts=cuts,
             min_duration=(campaign.min_sec or 0.0) if campaign else 0.0,
+            brand=brand,
         )
         if clip.layout != args.layout:
             print(f"  Clip #{cand.rank}: no face to follow, so it uses the center crop.")
@@ -190,6 +208,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "scene_cuts_detected": len(cuts),
         "transcript_segments": len(segments),
         "layout": args.layout,
+        "client": brand.slug if args.client is not None else "",
         "campaign": campaign.to_dict() if campaign else None,
         "candidates": [c.to_dict() for c in candidates],
         "rendered_clips": rendered,
@@ -214,7 +233,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 def _cmd_status(_args: argparse.Namespace) -> int:
     data_dir = _project_root() / "data"
-    campaigns = load_campaigns(data_dir / "campaigns.csv")
+    campaigns = _board(_project_root()).campaigns()
     clips, warnings = load_metrics(data_dir / "metrics.csv")
     total_payout = sum(c.payout_usd for c in clips)
 
@@ -229,6 +248,34 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     print(f"  Total payout USD : ${total_payout:,.2f} (split: ${total_payout / 2:,.2f} each)")
     print("  Monthly goal     : €5,000 gross (€2,500 each)")
     return 0
+
+
+def _cmd_campaigns(args: argparse.Namespace) -> int:
+    root = Path(args.workdir).resolve() if args.workdir else _project_root()
+    board = _board(root)
+    try:
+        board.refresh()
+    except (OSError, ValueError) as exc:
+        print(f"Could not update the campaign list: {exc}", file=sys.stderr)
+        if not board.state["offers"]:
+            return 1
+    if args.test_alert:
+        board.notifier.change({"test": True})
+    offers = [
+        o
+        for o in board.state["offers"]
+        if o["kind"] != "pool" and o["rate_usd"] >= args.min_rate and (o["left_pct"] or 0) >= 10
+    ]
+    offers.sort(key=lambda o: -(o["left_per_clipper"] or 0))
+    print(f"{'pay':>7s} {'left':>10s} {'clippers':>8s} {'left each':>10s}  campaign")
+    for o in offers[: args.top_n]:
+        note = " (pays only for some countries)" if o["by_country"] else ""
+        print(
+            f"{o['rate_usd']:7.2f} {o['left_usd'] or 0:10,.0f} {o['clippers']:8d} "
+            f"{o['left_per_clipper'] or 0:10,.0f}  {o['name']}{note}"
+        )
+    # In the cloud nobody reads this output. Failing keeps the old memory, so the next run retries.
+    return 1 if board.notifier.secret_topic and board.notifier.failed_pushes else 0
 
 
 def _cmd_learn(_args: argparse.Namespace) -> int:
@@ -268,6 +315,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn = sub.add_parser("learn", help="Turn data/metrics.csv results into hook weights.")
     p_learn.set_defaults(func=_cmd_learn)
 
+    p_cam = sub.add_parser("campaigns", help="List open paid campaigns, best room first.")
+    p_cam.add_argument("--min-rate", type=float, default=1.0, help="Lowest pay per 1,000 views.")
+    p_cam.add_argument("--top-n", type=int, default=15)
+    p_cam.add_argument("--test-alert", action="store_true", help="Also send a test alert.")
+    p_cam.add_argument("--workdir", help="Override project work root.")
+    p_cam.set_defaults(func=_cmd_campaigns)
+
     p_stu = sub.add_parser("studio", help="Launch local Web Studio UI (http://127.0.0.1:8787).")
     p_stu.add_argument("--port", type=int, default=8787)
     p_stu.add_argument("--no-browser", action="store_true")
@@ -282,11 +336,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Process an approved video URL or local MP4.")
     p_run.add_argument("source", help="Approved campaign video URL or local file path.")
     p_run.add_argument("--subtitles", help="Optional path to .vtt/.srt file.")
-    p_run.add_argument("--language", default="en", help="Caption/transcription language (default: en).")
+    p_run.add_argument("--language", help="Subtitle language, like de (default: the one spoken in the video).")
     p_run.add_argument("--whisper-model", default="base", help="Whisper model size (mlx/faster).")
     p_run.add_argument("--top-n", type=int, default=5, help="Number of vertical clips to extract.")
     p_run.add_argument("--only-ranks", help="Comma-separated candidate ranks to render (e.g. 1,3,5).")
     p_run.add_argument("--campaign", help="Apply an active campaign from data/campaigns.csv (part of its name).")
+    p_run.add_argument("--client", help="Use a client's logo, colors and font, saved in the Studio.")
     p_run.add_argument("--min-sec", type=float, help="Minimum clip length (default: campaign brief, else 20).")
     p_run.add_argument("--max-sec", type=float, help="Maximum clip length (default: campaign brief, else 58).")
     p_run.add_argument(
