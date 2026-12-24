@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -93,7 +94,7 @@ def _rendered(state, title: str = "My clip", campaign: str = "Vyro / Acme") -> s
         "campaign_url": "https://contentrewards.com/c/campaigns/abc",
         "compliance": {"checks": []},
     }
-    kit = {"source": "talk.mp4", "client": "", "rendered_clips": [item]}
+    kit = {"source": "talk.mp4", "title": "Talk", "client": "", "rendered_clips": [item]}
     kit["campaign"] = {"name": campaign} if campaign else None
     (folder / "publish_kit.json").write_text(json.dumps(kit), encoding="utf-8")
     return str(clip)
@@ -357,6 +358,34 @@ def test_a_client_saved_in_the_studio_shows_up_everywhere(app) -> None:
     assert client.call("/api/client/preview?client=nord")[1]["Content-Type"] == "image/png"
 
 
+def test_channel_problems_reach_the_page(app, monkeypatch) -> None:
+    client, state = app
+    form = {"name": "Nord", "channel": "@nord"}
+    if not has_pillow():
+        pytest.skip("Pillow not installed")
+
+    def offline(link: str) -> str:
+        raise RuntimeError("Unable to download API page")
+
+    monkeypatch.setattr(studio, "find_channel", offline)
+    status, reply = client.json("/api/client", form)
+    assert status == 502 and "Unable to download" in reply["error"]
+    assert client.json("/api/info")[1]["clients"] == {}  # nothing half-saved
+
+    video = {"id": "abcdefghijk", "title": "Episode 1", "link": "", "published": "2026-12-24T10:00:00+00:00"}
+    monkeypatch.setattr(studio, "find_channel", lambda link: "UC" + "a" * 22)
+    monkeypatch.setattr("clipping_engine.channels.latest_videos", lambda channel_id: [video])
+    assert client.json("/api/client", form) == (200, {"client": "nord"})
+    nord = client.json("/api/info")[1]["clients"]["nord"]
+    assert nord["watch"]["newest"]["title"] == "Episode 1" and nord["folder"].endswith("nord")
+
+    started = []
+    monkeypatch.setattr(state, "clip_channel_video", lambda *a, **k: started.append((a, k)) or "job")
+    assert client.json("/api/client/newest", {"client": "nord"}) == (202, {"job_id": "job"})
+    assert started == [(("nord", video), {"patient": False})]  # someone is watching, so no quiet retries
+    assert client.json("/api/client/newest", {"client": "../nord"})[0] == 400
+
+
 def test_from_posting_to_results(app, monkeypatch) -> None:
     client, state = app
     path = _rendered(state)
@@ -386,12 +415,12 @@ def test_from_posting_to_results(app, monkeypatch) -> None:
     assert status == 409 and "Close metrics.csv in Excel" in reply["error"]
     assert client.json("/api/results")[1]["posts"][0]["views"] == 1200
 
-    zip_path = client.json("/api/review", {"path": path})[1]["path"].replace("\\", "/")
+    zip_path = client.json("/api/review", {"slug": "talk"})[1]["path"].replace("\\", "/")
     status, headers, raw = client.call(f"/api/video?path={zip_path}&download=1")
     assert status == 200 and raw[:2] == b"PK" and "review.zip" in headers["Content-Disposition"]
 
 
-@pytest.mark.parametrize("route", ["/api/check", "/api/posted", "/api/review"])
+@pytest.mark.parametrize("route", ["/api/check", "/api/posted"])
 def test_only_finished_clips_can_be_posted(app, route: str) -> None:
     client, state = app
     _rendered(state)
@@ -401,13 +430,23 @@ def test_only_finished_clips_can_be_posted(app, route: str) -> None:
     assert state.ledger.posts == []
 
 
+def test_clips_are_found_by_their_folder_name_only(app) -> None:
+    client, state = app
+    _rendered(state)
+    assert client.json("/api/kit?slug=talk")[1]["clips"][0]["suggested_title"] == "My clip"
+    (state.root / "publish_kit.json").write_text('{"rendered_clips": []}', encoding="utf-8")
+    for slug in ("", "..", "../output/talk", "talk/", "nope"):
+        assert client.call("/api/kit?slug=" + slug)[0] == 404
+        assert client.json("/api/review", {"slug": slug})[0] == 400
+
+
 @needs_ffmpeg
 def test_one_sentence_to_the_helper_makes_a_finished_clip(app) -> None:
     client, state = app
     _talk(state.inbox_dir)
     client.json("/api/settings", {"campaign": "Vyro / Acme", "layout": "crop", "burn_captions": False})
     (step,) = client.json("/api/helper")[1]["todo"]
-    assert step["ask"] == "Make clips from talk.mp4"
+    assert step["buttons"][0]["ask"] == "Make clips from talk.mp4"
 
     answer = client.json("/api/helper", {"text": "make 1 clip from talk.mp4"})[1]
     done = client.finish(answer["job_id"])
@@ -432,13 +471,14 @@ def test_a_failed_job_raises_an_alert_without_telling_the_push_service_why(app, 
             break
         time.sleep(0.05)
     item = client.json("/api/notifications")[1]["items"][0]
-    assert item["title"] == "Could not make the clips" and len(item["body"]) > 10
+    assert item["title"] == "Could not make clips from broken.mp4" and len(item["body"]) > 10
     assert pushed == ["Open the Studio to see why."]
 
 
 def test_new_inbox_videos_start_once_and_only_when_complete(app, monkeypatch) -> None:
     _client, state = app
     started = []
+    state.change_settings({"auto_clips": True})
     monkeypatch.setattr(state, "make_clips", lambda source, count: started.append(Path(source).name))
     video = state.inbox_dir / "talk.mp4"
     video.write_bytes(b"1")
@@ -452,11 +492,18 @@ def test_new_inbox_videos_start_once_and_only_when_complete(app, monkeypatch) ->
     assert started == ["talk.mp4"]
     done = state.output_dir / "second"
     done.mkdir()
+    second = state.inbox_dir / "Second.mp4"
+    second.write_bytes(b"1")
     (done / "publish_kit.json").write_text("{}", encoding="utf-8")
-    (state.inbox_dir / "Second.mp4").write_bytes(b"1")
     for _ in range(3):
         state.check_inbox()
     assert started == ["talk.mp4"]  # it already has clips
+    second.write_bytes(b"another video with the same name")
+    later = time.time() + 5
+    os.utime(second, (later, later))
+    for _ in range(3):
+        state.check_inbox()
+    assert started == ["talk.mp4", "Second.mp4"]
 
 
 def test_only_one_video_is_worked_on_at_a_time(app) -> None:

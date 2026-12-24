@@ -301,7 +301,7 @@ def render_clip(
         encoding="utf-8",
     )
 
-    banner_label = hook_banner_text if hook_banner_text is not None else candidate.suggested_title
+    banner_label = hook_banner_text if hook_banner_text is not None else candidate.banner
     # Pillow first, so captions look the same whether or not this ffmpeg has libass.
     use_pillow_caps = burn_captions and has_pillow()
     use_libass = (

@@ -20,6 +20,7 @@ _LINK = r"https?://[^\s<>\"\\/?#][^\s<>\"]*"
 _RULES = (
     ("results", r"\bhow much\b.*\b(earn|earned|make|made|get|got)\b|\bresults?\b|\bwhich hooks?\b"),
     ("make", r"^(please |can you |could you |now )*(make|cut|create|render|clip)\b(?!.*\b(money|cash|living)\b)"),
+    ("clients", r"\b(clients?|customers?|review)\b"),
     ("vyro", r"\b(beast|mrbeast|vyro)\b"),
     (
         "campaigns",
@@ -40,7 +41,7 @@ _KNOWN = (
     "there their these other that what with beast mrbeast vyro "
     "money earn earned paid payout income post upload submit publish clip clips make create render cut "
     "video videos inbox newest results result hook hooks label allowed legal copyright rights rules "
-    "phone iphone android next help start stuck best better highest"
+    "phone iphone android next help start stuck best better highest client clients customer review"
 ).split()
 
 _APPS = {
@@ -84,6 +85,13 @@ _ANSWERS: dict[str, tuple[str, list[dict[str, str]]]] = {
         "post anything there. Submit your clips on its site by hand.",
         [_BEST],
     ),
+    "clients": (
+        "Save each client in Settings: logo, colors, clips per video and their YouTube channel. Every new video then "
+        "becomes clips and a review page by itself, and an alert tells you. If they send you the file instead, put "
+        "it in their folder in the inbox. To find clients, answer creators who are looking for an editor. In "
+        "Germany, advertising emails need consent first, also to companies.",
+        [{"label": "Set up a client", "go": "#settings"}],
+    ),
     "phone": (
         "On your computer, press Use on your phone at the top. It gives you a private link that works on the same "
         "Wi-Fi. Alerts can reach your phone too. Turn that on in Settings.",
@@ -120,6 +128,7 @@ def _guess_topic(text: str) -> Optional[str]:
         "money": "how to earn money or get paid",
         "rules": "what is allowed, ad labels, copyright",
         "vyro": "MrBeast or the Vyro site",
+        "clients": "working for clients, their channels or the review page",
         "phone": "using the app on a phone",
         "next": "what to do now",
         "none": "anything else",
@@ -139,30 +148,45 @@ def _guess_topic(text: str) -> Optional[str]:
     return topic if topic in meaning and topic != "none" else None
 
 
-def _amount(count: int, thing: str) -> str:
+def amount(count: int, thing: str) -> str:
     return f"1 {thing}" if count == 1 else f"{count} {thing}s"
 
 
-def todo(facts: dict[str, Any]) -> list[dict[str, str]]:
-    """List what to do next, each with the button that does it. What earns soonest comes first."""
-    steps = []
+def todo(facts: dict[str, Any]) -> list[dict[str, Any]]:
+    """List what to do next, each with the buttons that do it. What earns soonest comes first."""
+    steps: list[dict[str, Any]] = []
+
+    def step(say: str, *buttons: dict[str, str]) -> None:
+        steps.append({"say": say, "buttons": list(buttons)})
+
+    for kit in facts["reviews"][:3]:
+        ready = f"{amount(kit['clips'], 'clip')} for {kit['client']} from {kit['title']}."
+        step(
+            f"{ready} Watch before you send the review page. {kit['note']}".strip(),
+            {"label": "Show clips", "kit": kit["slug"]},
+            {"label": "Get review page", "review": kit["slug"]},
+        )
     if facts["unposted"]:
         verb = "is" if facts["unposted"] == 1 else "are"
-        ready = f"{_amount(facts['unposted'], 'clip')} {verb} ready to post."
-        steps.append({"say": ready, "label": "Show", "go": "#save"})
+        ready = f"{amount(facts['unposted'], 'clip')} {verb} ready to post."
+        step(ready, {"label": "Show", "kit": ""})
     for video in facts["waiting"][:2]:
         ask = f"Make clips from {video['name']}"
-        steps.append({"say": f"{video['name']} has no clips yet.", "label": "Make clips", "ask": ask})
+        step(f"{video['name']} has no clips yet.", {"label": "Make clips", "ask": ask})
     if facts["unrated"]:
-        missing = f"Add the views and payout for {_amount(facts['unrated'], 'post')}."
-        steps.append({"say": missing, **_RESULTS})
-    if not facts["mine"]:
-        steps.append({"say": "Pick a campaign that pays.", **_BEST})
-    elif not steps:
+        step(f"Add the views and payout for {amount(facts['unrated'], 'post')}.", _RESULTS)
+    if steps:
+        pass
+    elif facts["mine"]:
         now = next((c for c in facts["mine"] if c["name"] == facts["campaign"]), facts["mine"][0])
         say = f"Get the next video for {now['name']}. Paste its link here or put the file in the inbox folder."
-        steps.append({"say": say, **({"label": "Open campaign", "url": now["url"]} if now["url"] else _BEST)})
-    return steps
+        step(say, {"label": "Open campaign", "url": now["url"]} if now["url"] else _BEST)
+    elif facts["channels"]:
+        step(f"All done. New videos from {' and '.join(facts['channels'])} become clips by themselves.")
+    if not facts["mine"] and not facts["channels"]:
+        step("Pick a campaign that pays.", _BEST)
+    # Work in progress goes first, because it explains why the computer is busy.
+    return [{"say": work, "buttons": []} for work in facts["working"]] + steps
 
 
 def _make(text: str, facts: dict[str, Any]) -> dict[str, Any]:
@@ -177,7 +201,7 @@ def _make(text: str, facts: dict[str, Any]) -> dict[str, Any]:
     count = int(wanted[1]) if wanted else DEFAULT_CLIPS
     rules = f"for {facts['campaign']}" if facts["campaign"] else "without a campaign, so no ad label is added"
     return {
-        "say": f"I am making up to {_amount(count, 'clip')} from {name}, {rules}. You can lock your phone. An "
+        "say": f"I am making up to {amount(count, 'clip')} from {name}, {rules}. You can lock your phone. An "
         "alert tells you when they are ready.",
         "make": {"source": source, "count": count},
     }
@@ -217,7 +241,7 @@ def _results(facts: dict[str, Any]) -> dict[str, Any]:
         say = "No results yet. After posting, press I posted it. Add the views and payout a few days later."
     else:
         say = (
-            f"You earned ${r['earned']:,.2f} from {_amount(r['clips'], 'clip')} with {r['views']:,} views. "
+            f"You earned ${r['earned']:,.2f} from {amount(r['clips'], 'clip')} with {r['views']:,} views. "
             f"That is ${r['per_clip']:,.2f} per clip."
         )
     return {"say": say, "buttons": [_RESULTS]}

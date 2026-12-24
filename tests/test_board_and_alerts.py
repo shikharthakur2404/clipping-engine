@@ -99,7 +99,7 @@ class Site:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, cards: str) -> None:
         self.cards, self.status, self.error, self.requests = cards, "", None, 0
-        monkeypatch.setattr(board_module, "_get", self._get)
+        monkeypatch.setattr(board_module, "fetch_page", self._get)
 
     def _get(self, url: str) -> str:
         self.requests += 1
@@ -352,7 +352,7 @@ def test_downloads_are_compressed_and_identify_the_tool(monkeypatch: pytest.Monk
         return Reply()
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_open)
-    assert board_module._get("https://contentrewards.com/c/discover") == "Größe"
+    assert board_module.fetch_page("https://contentrewards.com/c/discover") == "Größe"
     assert seen["User-agent"].startswith("clipping-engine/")
 
 

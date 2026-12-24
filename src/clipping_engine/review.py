@@ -33,7 +33,7 @@ button {{ min-height: 44px; padding: 0 18px; border: 1px solid var(--line); bord
 </head>
 <body>
 {logo}<h1>{title}</h1>
-<p>Watch each clip, then approve it or say what to change. At the end, copy your answer and send it back.</p>
+{source}<p>Watch each clip, then approve it or say what to change. At the end, copy your answer and send it back.</p>
 <div class="clips">{clips}</div>
 <h2>Your answer</h2>
 <textarea id="answer" rows="8" readonly aria-label="Your answer"></textarea>
@@ -62,7 +62,7 @@ write();
 """
 
 
-def build_review(clips: list[dict[str, Any]], brand: Brand, folder: Path) -> Path:
+def build_review(clips: list[dict[str, Any]], brand: Brand, folder: Path, source: str = "") -> Path:
     """Write review.zip next to the clips. It opens without internet and needs no account."""
     cards = []
     for number, clip in enumerate(clips, start=1):
@@ -78,6 +78,7 @@ def build_review(clips: list[dict[str, Any]], brand: Brand, folder: Path) -> Pat
     has_logo = bool(brand.logo) and Path(brand.logo).is_file()
     page = _PAGE.format(
         title=html.escape(f"Clips for {brand.name}" if brand.name else "Your clips"),
+        source=f"<p>From: {html.escape(source)}</p>\n" if source else "",
         mark=brand.highlight,
         logo='<img class="logo" src="logo.png" alt="" />\n' if has_logo else "",
         clips="".join(cards),

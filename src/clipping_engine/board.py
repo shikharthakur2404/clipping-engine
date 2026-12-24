@@ -137,7 +137,8 @@ def parse_board(page: str) -> list[Offer]:
     return list(offers.values())
 
 
-def _get(url: str) -> str:
+def fetch_page(url: str) -> str:
+    """Download a public web page or feed. Raises OSError when offline."""
     headers = {"User-Agent": f"clipping-engine/{__version__}", "Accept-Encoding": "gzip"}
     with urllib.request.urlopen(
         urllib.request.Request(url, headers=headers), timeout=20
@@ -197,14 +198,14 @@ class Board:
     def refresh(self) -> None:
         """Fetch the board and announce what changed. Raises OSError when offline."""
         with self.lock:
-            offers = {o.id: o for url in BOARD_URLS for o in parse_board(_get(url))}
+            offers = {o.id: o for url in BOARD_URLS for o in parse_board(fetch_page(url))}
             if not offers:
                 raise ValueError("Content Rewards changed its page, so the list could not be read.")
             before = self.state
             followed = {}
             for campaign in load_campaigns(self.campaigns_csv):
                 if campaign.url.startswith(SITE + "/c/campaigns/"):
-                    status = parse_status(_get(campaign.url))
+                    status = parse_status(fetch_page(campaign.url))
                     if status is not None:
                         followed[campaign.url] = {**status, "name": campaign.name}
             self.state = {

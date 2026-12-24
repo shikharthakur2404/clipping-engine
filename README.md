@@ -38,7 +38,7 @@ Vyro is not read automatically, because its clipper rules ban automation and thr
 | :--- | :--- |
 | New campaigns | A campaign appears that pays at least what you set, or one of yours opens again |
 | Budgets and status | One of yours drops below 40% of its budget, or stops |
-| Finished clips | A render is done or failed |
+| Finished clips | A render is done or failed, also for the videos of your clients |
 | Deadlines | 10 minutes before Content Rewards' 30-minute limit, after you press **I posted it** |
 | Results to add | 3 days after a post, to enter its views and payout |
 
@@ -52,9 +52,25 @@ Vyro is not read automatically, because its clipper rules ban automation and thr
 Then switch off *New campaigns* in the Studio, or you get each one twice. GitHub pauses schedules in repositories without activity for 60 days.
 
 ## Clients
-Save a client once under **Settings, Clients**: logo, colors, font and what they never want clipped. Pick the client in the Render step, or use `--client "Name"` in a terminal. The logo sits below the hook banner or above the captions, because TikTok and Instagram cover the top edge with their own buttons.
+Save a client once under **Settings, Clients**: logo, colors, font, words they never want clipped, and how many clips they get per video. Pick the client in the Render step, or use `--client "Name"` in a terminal. The logo sits below the hook banner or above the captions, because TikTok and Instagram cover the top edge with their own buttons.
 
-**Make a review page to send to a client** in the Post step packs the clips into one zip. The client unzips it on a computer, opens `index.html`, approves or comments, and copies the answer back to you. It needs no account and no internet.
+**The review page** packs the clips into one zip. The client unzips it on a computer, opens `index.html`, approves or comments, and copies the answer back to you. It needs no account and no internet.
+
+### New videos become clips by themselves
+While the Studio is open, a client's new videos turn into clips in their look, plus a review page. An alert tells you, and the helper lists what is waiting for you. There are two ways in:
+
+| | How | Good to know |
+| :--- | :--- | :--- |
+| **Their file** | Put it in `inbox/<client>/`, with a `.vtt` or `.srt` file of the same name if they have one | Best quality, and it breaks no rule |
+| **Their YouTube channel** | Paste the channel link in the client's settings | [YouTube's terms](https://www.youtube.com/t/terms) do not allow downloads without YouTube's own permission, even when the client agrees |
+
+- Videos that are already on a channel when you add it are left alone. **Make clips from the newest video now** starts on the latest one.
+- The channel is checked every 15 minutes. After a break, the Studio catches up on the last 15 uploads.
+- It skips Shorts and waits until streams and premieres are over. It also waits up to a day for YouTube to write the subtitles, unless speech to text is installed.
+- A failed download is tried three times before you get an alert. Videos over 4 hours are not started by themselves.
+- Clips in which one of the client's unwanted words is said are left out, and the Studio says so. It finds words, not topics, so watch the clips before you send them.
+- Only the last three downloads per channel stay on the disk.
+- The hook ranking knows English phrases best. In other languages it goes by numbers, questions and loud moments.
 
 ## Before You Post, and After
 In the Post step, choose where the clip goes. The Studio then checks what usually gets a clip rejected:
@@ -73,13 +89,14 @@ Press **I posted it** and the clip appears under **Results**. Enter its views an
 - Other websites cannot use or embed the Studio, and the page may only run its own script.
 - Finished clips carry no data from the source file, such as the place a phone video was filmed.
 - `data/campaigns.csv`, `data/metrics.csv`, `clients/`, `work/` and `output/` are ignored by Git, so earnings, client files and the alert name never reach GitHub.
-- The Studio downloads the campaign list and the videos you ask for. Only alerts are sent out, through ntfy.sh and only if you switch that on. They name campaigns, video files and clip titles.
+- The Studio downloads the campaign list and the videos you ask for. Only alerts are sent out, through ntfy.sh and only if you switch that on. They name campaigns, clients, video files and clip titles.
 
 ## Core Stack (€0)
 - **Required:** `ffmpeg`, `ffprobe`, `yt-dlp`, and Python 3.9+ with Pillow (`pip install pillow`). Mac: `brew install ffmpeg yt-dlp`. Windows: `winget install Gyan.FFmpeg yt-dlp.yt-dlp`.
 - **Zero-download defaults:** WebVTT/SRT auto-captions from `yt-dlp` + native `ffmpeg` scene-cut detection + deterministic 0-token hook scoring.
 - **Follow the speaker:** `/usr/bin/python3 -m pip install mediapipe` on the Mac, because the launcher uses that Python, or `py -3 -m pip install mediapipe` on Windows. The first use downloads Google's face model once (3.8 MB), then it works offline. With only OpenCV installed it still tracks, less reliably. With neither, it center-crops.
 - **Raw MP4s without captions:** `pip install mlx-whisper` (Apple Silicon) or `pip install faster-whisper` (Windows).
+- **Subtitles from links** are in the language that is spoken in the video. `--language de` picks another one.
 - **Everything at once:**
   ```zsh
   python3.11 -m venv .venv && source .venv/bin/activate

@@ -31,6 +31,9 @@ def facts(**changes) -> dict:
     values = {
         "inbox": [],
         "waiting": [],
+        "working": [],
+        "reviews": [],
+        "channels": [],
         "unposted": 0,
         "unrated": 0,
         "results": {"clips": 0, "views": 0, "earned": 0.0, "per_clip": 0.0},
@@ -67,6 +70,8 @@ def video(name: str) -> dict:
         ("do i need #ad", "rules"),
         ("is my video too long", "clips"),  # a question about clips must not start a job
         ("is https://x.example/v allowed", "rules"),
+        ("how do i find clients", "clients"),
+        ("make clips for my client", "make"),
         ("there is a problem with the banner", None),
     ],
 )
@@ -125,7 +130,7 @@ def test_campaign_tips_fit_the_question() -> None:
 
 
 def test_todo_puts_what_earns_first_and_always_has_a_next_step() -> None:
-    assert [step["ask"] for step in todo(facts())] == ["Best campaigns"]
+    assert [step["buttons"][0]["ask"] for step in todo(facts())] == ["Best campaigns"]
     acme = {"name": "Vyro / Acme", "url": "https://x.example"}
     busy = facts(
         unposted=1, waiting=[video("a.mp4"), video("b.mp4"), video("c.mp4")], unrated=2, mine=[acme]
@@ -137,10 +142,22 @@ def test_todo_puts_what_earns_first_and_always_has_a_next_step() -> None:
         "Add the views and payout for 2 posts.",
     ]
     # Every button that asks something has to be understood again.
-    assert reply(todo(busy)[1]["ask"], busy)["make"]["source"] == "/inbox/a.mp4"
+    assert reply(todo(busy)[1]["buttons"][0]["ask"], busy)["make"]["source"] == "/inbox/a.mp4"
     (idle,) = todo(facts(mine=[acme]))
-    assert "Vyro / Acme" in idle["say"] and idle["url"] == "https://x.example"
+    assert "Vyro / Acme" in idle["say"] and idle["buttons"][0]["url"] == "https://x.example"
     assert reply("what now", busy)["steps"] == todo(busy)
+
+
+def test_client_work_comes_first_and_shows_its_progress() -> None:
+    kit = {"slug": "ep-12", "title": "Episode 12", "client": "Nord", "clips": 1, "note": "Left out 1 moment."}
+    state = facts(reviews=[kit], working=["Working on Episode 13 for Nord: Rendering"], channels=["Nord"])
+    progress, review = todo(state)
+    assert progress == {"say": "Working on Episode 13 for Nord: Rendering", "buttons": []}
+    assert review["say"].startswith("1 clip for Nord from Episode 12.")
+    assert review["say"].endswith("Left out 1 moment.")
+    assert [b.get("kit") or b.get("review") for b in review["buttons"]] == ["ep-12", "ep-12"]
+    (quiet,) = todo(facts(channels=["Nord", "Süd"]))  # nobody who only has clients needs campaign tips
+    assert "Nord and Süd" in quiet["say"] and quiet["buttons"] == []
 
 
 def test_results_are_real_numbers() -> None:

@@ -115,3 +115,11 @@
   - Campaigns that look like gambling (casino, slots, "rips") get a warning, no alert, and are never suggested.
   - Fixed: opening Settings directly showed no alert choices, and changing one then reset the others.
   - What platforms allow to be automated: `CLIPPING_DEEP_RESEARCH.md` section 7. New since November 2: free, public YouTube uploads through one's own API project.
+- **2026-12-24 (Session 7 — v0.6 Client Channels):**
+  - Shipped **`clipping-engine v0.6.0`** on branch `feat/campaign-board`:
+    - `channels.py` (new): watches clients' YouTube channels through the public feed. New videos become clips in the client's look, a review page and an alert, without anyone pressing a button.
+    - The same happens with files in `inbox/<client>/`. **Prefer this way:** YouTube's terms do not allow downloads without its own permission, even when the client agrees.
+    - Clips that mention a client's unwanted words are left out. The Post step has a menu with the last 20 videos.
+  - **Fixed: subtitles from links were always English.** A German video got YouTube's English translation burned in. Links now use the language that is spoken.
+  - Fixed: videos without subtitles got a banner that said "Clip 1", and a new file with an old name reused the old transcript.
+  - Tested with a stand-in for YouTube and with real channel feeds. **A real download from YouTube was not tested.**

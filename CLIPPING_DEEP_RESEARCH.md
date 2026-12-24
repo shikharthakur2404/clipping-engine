@@ -211,6 +211,7 @@ If we ever build a local browser preview/trim UI for Mád (no Python install nee
 | Upload to Instagram | Yes, for your own professional account through a Meta developer app. One Meta page says up to 100 posts a day, another says 50. | [Content publishing](https://developers.facebook.com/documentation/instagram-platform/content-publishing) |
 | Upload to TikTok | Not usable yet. Until TikTok audits the app, posts stay private and the account has to be private too. | [Content sharing guidelines](https://developers.tiktok.com/doc/content-sharing-guidelines) |
 | Notice a client's new YouTube video | Yes, YouTube offers a feed per channel. | [Push notifications](https://developers.google.com/youtube/v3/guides/push_notifications) |
+| Download that video from YouTube | Not without YouTube's own permission, even if the client agrees. The clean way is the client's original file. | [Terms of service](https://www.youtube.com/t/terms) |
 | Anything on Vyro | No. Its clipper rules ban bots and automation. | [Content requirements](https://vyro.com/content-requirements) |
 | Advertising emails to possible clients | Not in Germany. Companies also have to agree first, provably. | [IHK München](https://www.ihk-muenchen.de/ratgeber/recht/werbung-fairer-wettbewerb/marketing-per-email-telefon-brief-etc/) |
 

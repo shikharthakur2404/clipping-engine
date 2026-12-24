@@ -167,7 +167,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     for cand in candidates:
         if args.dry_run:
             continue
-        banner_text = args.hook_text if args.hook_text is not None else cand.suggested_title
+        banner_text = args.hook_text if args.hook_text is not None else cand.banner
         clip = render_clip(
             source_video=ingest.video_path,
             candidate=cand,
@@ -336,7 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Process an approved video URL or local MP4.")
     p_run.add_argument("source", help="Approved campaign video URL or local file path.")
     p_run.add_argument("--subtitles", help="Optional path to .vtt/.srt file.")
-    p_run.add_argument("--language", default="en", help="Caption/transcription language (default: en).")
+    p_run.add_argument("--language", help="Subtitle language, like de (default: the one spoken in the video).")
     p_run.add_argument("--whisper-model", default="base", help="Whisper model size (mlx/faster).")
     p_run.add_argument("--top-n", type=int, default=5, help="Number of vertical clips to extract.")
     p_run.add_argument("--only-ranks", help="Comma-separated candidate ranks to render (e.g. 1,3,5).")

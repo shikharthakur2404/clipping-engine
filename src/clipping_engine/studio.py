@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional
 
 from clipping_engine.board import SITE, Board
 from clipping_engine.brand import CORNERS, PLAIN, Brand, fonts, load_brands, save_brand
+from clipping_engine.channels import WATCH, ChannelWatch, find_channel
 from clipping_engine.compliance import (
     Campaign,
     audit_rendered_clip,
@@ -32,9 +33,9 @@ from clipping_engine.compliance import (
     post_caption,
 )
 from clipping_engine.feedback import load_hook_weights
-from clipping_engine.helper import DEFAULT_CLIPS, reply, todo
+from clipping_engine.helper import DEFAULT_CLIPS, amount, reply, todo
 from clipping_engine.hooks import select_clips
-from clipping_engine.ingest import ingest_source, is_url, probe_video, slugify
+from clipping_engine.ingest import ingest_source, is_url, probe_video, read_link, slugify
 from clipping_engine.ledger import PLATFORMS, Ledger, check_post, same_moment
 from clipping_engine.models import ClipCandidate, TranscriptSegment
 from clipping_engine.notify import Notifier
@@ -50,6 +51,8 @@ MAX_BODY = 16_000_000  # room for a logo and a font file
 WRONG_KEY_WAIT_SEC = 1.0
 INBOX_CHECK_SEC = 10.0
 RESULT_DAYS = 3  # views need a few days before they say anything
+MAX_AUTO_SEC = 4 * 3600  # a day-long stream would fill the disk while nobody is watching
+RECENT_KITS = 20
 LOOKS = ("", "light", "dark", "night")
 # Choices the Studio remembers, with their defaults. Saved on the computer, so a phone shares them.
 SETTINGS: dict[str, Any] = {
@@ -548,10 +551,15 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
       <label for="client-font-file">Or their own font (.ttf, .otf)<input id="client-font-file" type="file" accept=".ttf,.otf" /></label>
       <label for="client-logo">Logo<input id="client-logo" type="file" accept="image/*" /></label>
       <label for="client-corner">Logo position<select id="client-corner"></select></label>
-      <label for="client-never">Never clip this<textarea id="client-never" rows="2" placeholder="Topics or names this client wants left out"></textarea></label>
+      <label for="client-never">Never clip these words<textarea id="client-never" rows="2" placeholder="Separated by commas, like: lawsuit, politics"></textarea></label>
+      <label for="client-channel">YouTube channel<input id="client-channel" type="text" maxlength="200" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://www.youtube.com/@name" /></label>
+      <label for="client-count">Clips per video<input id="client-count" type="number" min="1" max="10" /></label>
     </div>
+    <p class="small">With a channel, every new video becomes clips and a review page by itself while the Studio is open. YouTube's terms do not allow downloads without its permission, even for clients. The safe way is to have them send you the file and put it in their folder, which works the same.</p>
     <button id="client-save" class="button" type="button">Save client</button>
     <p id="client-hint" class="small note" role="status"></p>
+    <p id="client-watch" class="small path"></p>
+    <button id="client-newest" class="quiet" type="button" hidden>Make clips from the newest video now</button>
     <img id="client-preview" alt="How this client's clips look" hidden />
 
     <h3>System check</h3>
@@ -609,7 +617,9 @@ summary { min-height: 36px; cursor: pointer; font-weight: 600; }
 
   <section id="save" hidden aria-labelledby="save-title">
     <h2 id="save-title">Post</h2>
-    <div class="checks"><button id="review" class="quiet" type="button">Make a review page to send to a client</button></div>
+    <label id="kits-label" for="kits" hidden>Clips from<select id="kits"></select></label>
+    <p id="kit-note" class="small warn" hidden></p>
+    <div class="checks"><button id="review" class="quiet" type="button">Get a review page to send to a client</button></div>
     <div id="clips" class="clips"></div>
   </section>
 
@@ -627,6 +637,7 @@ const HOOK_NAMES = {
   high_arousal: "Strong word", open_question: "Question", numeric_anchor: "A number", tight_opener: "Quick start",
   high_pacing: "Fast talking", dynamic_cuts: "Many cuts", sweet_spot_len: "Good length", audio_spike: "Loud moment",
   weak_opener_penalty: "Slow start", ollama_rerank: "Picked by local AI",
+  no_transcript_fallback: "No subtitles",
 };
 const hookName = (tag) => HOOK_NAMES[tag] || tag;
 let info = { campaigns: [], clients: {} };
@@ -642,7 +653,7 @@ async function api(url, body) {
   const options = body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   const res = await fetch(url, options);
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || "Request failed");
+  if (!res.ok) throw new Error((data.error || "Request failed").replace(/^Invalid request: (.)/, (_, first) => first.toUpperCase()));
   return data;
 }
 
@@ -730,7 +741,7 @@ function showHooks(result) {
           <p class="small window"></p>
         </div>
         <label class="banner-field">Banner on the first frame
-          <input class="banner" type="text" maxlength="120" value="${esc(c.suggested_title)}" />
+          <input class="banner" type="text" maxlength="120" value="${esc(c.hook_text ? c.suggested_title : "")}" />
         </label>
         <div class="trims">
           <label>Start <output></output>
@@ -852,15 +863,7 @@ $("clips").addEventListener("input", (event) => {
   clearTimeout(card.timer);
   card.timer = setTimeout(() => checkClip(card), 300);
 });
-$("review").addEventListener("click", async () => {
-  try {
-    const { path } = await api("/api/review", { path: document.querySelector(".clip").dataset.path });
-    location.href = `/api/video?path=${encodeURIComponent(path)}&download=1`;
-    guide("save", "Your review page is downloading. Send the zip to your client. On a computer, they unzip it, open index.html, and send you their answer.");
-  } catch (err) {
-    guide("save", err.message, "warn");
-  }
-});
+$("review").addEventListener("click", () => getReview($("kits").value));
 
 $("clips").addEventListener("click", async (event) => {
   const posted = event.target.closest(".posted");
@@ -912,15 +915,18 @@ $("find").addEventListener("click", async () => {
   }
 });
 
-function finished(result) {
-  showClips(result.rendered);
+async function finished(result) {
+  await refresh();
+  await showKit("");
   const fallback = $("layout").value === "auto_speaker" && result.rendered.some((r) => r.layout !== "auto_speaker");
-  guide("save", (info.on_phone
+  const client = info.clients[(info.kits[0] || {}).client];
+  guide("save", (client
+    ? `Watch the clips, then get the review page and send it to ${client.name}.`
+    : info.on_phone
     ? "Press Save clip, then post it. On an iPhone, open the download and choose Share, then Save Video."
     : "Watch each clip and press Save clip. After posting it, press I posted it.")
     + (fallback ? " Some clips had no face to follow, so they use the center crop." : ""));
   $("save").scrollIntoView();
-  loadTodo();
 }
 
 $("go").addEventListener("click", async () => {
@@ -1048,12 +1054,17 @@ document.addEventListener("click", async (event) => {
 function helperButton(b) {
   if (b.url) return `<a class="button quiet" href="${esc(b.url)}" target="_blank" rel="noopener">${esc(b.label)}</a>`;
   if (b.go) return `<a class="button quiet" href="${esc(b.go)}">${esc(b.label)}</a>`;
+  if (b.kit != null) return `<button class="quiet" type="button" data-kit="${esc(b.kit)}">${esc(b.label)}</button>`;
+  if (b.review) return `<button class="quiet" type="button" data-review="${esc(b.review)}">${esc(b.label)}</button>`;
   return `<button class="quiet" type="button" data-ask="${esc(b.ask)}">${esc(b.label)}</button>`;
 }
-const stepList = (steps) => steps.map((step) => `<li><span>${esc(step.say)}</span>${helperButton(step)}</li>`).join("");
+const stepList = (steps) => steps.map((step) => `<li><span>${esc(step.say)}</span>${step.buttons.map(helperButton).join("")}</li>`).join("");
 
+let shownTodo = "";
 async function loadTodo() {
-  try { $("todo").innerHTML = stepList((await api("/api/helper")).todo); } catch (err) { /* the next round tries again */ }
+  let list;
+  try { list = stepList((await api("/api/helper")).todo); } catch (err) { return; }
+  if (list !== shownTodo) $("todo").innerHTML = shownTodo = list; // redrawing would take the focus from a button
 }
 
 let asked = 0;
@@ -1084,15 +1095,42 @@ $("ask").addEventListener("submit", (event) => {
   ask(text);
 });
 $("helper").addEventListener("click", async (event) => {
-  const button = event.target.closest("[data-ask]");
-  if (button) return ask(button.dataset.ask);
-  if (!event.target.closest('a[href="#save"]')) return;
-  // Clips made by itself, or from the phone, are not on this page yet.
+  const button = event.target.closest("[data-ask], [data-kit], [data-review], a[href='#save']");
+  if (!button) return;
+  if (button.dataset.ask) return ask(button.dataset.ask);
+  if (button.dataset.review) return getReview(button.dataset.review);
   event.preventDefault();
-  await refresh();
-  showClips(info.latest_renders);
+  await refresh(); // clips made by itself, or from the phone, are not on this page yet
+  await showKit(button.dataset.kit);
   $("save").scrollIntoView();
 });
+
+// Without a name, show the newest clips.
+async function showKit(slug) {
+  const name = slug || (info.kits[0] || {}).slug;
+  if (!name) return;
+  try {
+    const kit = await api("/api/kit?slug=" + encodeURIComponent(name));
+    $("kits").value = name;
+    $("kit-note").hidden = !kit.note;
+    $("kit-note").textContent = kit.note;
+    showClips(kit.clips);
+  } catch (err) {
+    guide("save", err.message, "warn");
+  }
+}
+$("kits").addEventListener("change", () => showKit($("kits").value));
+
+async function getReview(slug) {
+  try {
+    const { path } = await api("/api/review", { slug });
+    location.href = `/api/video?path=${encodeURIComponent(path)}&download=1`;
+    guide("save", "Your review page is downloading. Send the zip to your client. On a computer, they unzip it, open index.html, and send you their answer.");
+    loadTodo();
+  } catch (err) {
+    guide("save", err.message, "warn");
+  }
+}
 
 // Load everything again and keep the user's choices.
 async function refresh() {
@@ -1144,11 +1182,22 @@ function drawClientLists() {
 }
 function drawClient() {
   const slug = $("client-pick").value;
-  const c = info.clients[slug] || { name: "", highlight: "#facc15", box: "#0c1222", edge: "#38bdf8", font: "", corner: "top-left", never: "" };
+  const c = info.clients[slug] || { name: "", highlight: "#facc15", box: "#0c1222", edge: "#38bdf8", font: "", corner: "top-left", never: "", channel: "", per_video: 5 };
   ["name", "highlight", "box", "edge", "corner", "never"].forEach((field) => { $("client-" + field).value = c[field]; });
   $("client-font").innerHTML = [["", "Studio default"], ...info.fonts.map((f) => [f, f]), ...(c.own_font ? [[c.font, "Their own font"]] : [])].map(([value, name]) => `<option value="${esc(value)}">${esc(name)}</option>`).join("");
   $("client-font").value = c.font;
   $("client-logo").value = $("client-font-file").value = "";
+  $("client-channel").value = c.channel;
+  $("client-count").value = c.per_video;
+  const day = (when) => new Date(when).toLocaleDateString([], { dateStyle: "medium" });
+  const newest = c.watch && c.watch.newest;
+  $("client-newest").hidden = !newest;
+  $("client-watch").textContent = !slug ? "" : [
+    c.channel && !c.watch && "The channel is checked in a moment.",
+    c.watch && `Watching the channel, last checked ${new Date(c.watch.checked * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}.`,
+    newest && `Newest video: ${newest.title}, ${day(newest.published)}.`,
+    `Folder for their files: ${c.folder}`,
+  ].filter(Boolean).join(" ");
   $("client-preview").hidden = !slug;
   if (slug) $("client-preview").src = `/api/client/preview?client=${encodeURIComponent(slug)}&v=${Date.now()}`;
 }
@@ -1164,12 +1213,25 @@ $("client-pick").addEventListener("change", () => { $("client-hint").textContent
 $("client-save").addEventListener("click", async () => {
   try {
     const form = { logo_file: await readFile($("client-logo")), font_file: await readFile($("client-font-file")) };
-    ["name", "highlight", "box", "edge", "font", "corner", "never"].forEach((field) => { form[field] = $("client-" + field).value; });
+    ["name", "highlight", "box", "edge", "font", "corner", "never", "channel"].forEach((field) => { form[field] = $("client-" + field).value; });
+    form.per_video = Math.round(Number($("client-count").value)) || 5;
+    if (form.channel) $("client-hint").textContent = "Looking up the channel...";
     const { client } = await api("/api/client", form);
     await refresh();
     $("client-pick").value = client;
     drawClient();
-    $("client-hint").textContent = "Saved. Pick this client in the Render step.";
+    $("client-hint").textContent = form.channel ? "Saved. New videos on the channel become clips by themselves." : "Saved. Pick this client in the Render step.";
+  } catch (err) {
+    $("client-hint").textContent = err.message;
+  }
+});
+
+$("client-newest").addEventListener("click", async () => {
+  try {
+    const job = await api("/api/client/newest", { client: $("client-pick").value });
+    location.hash = "helper";
+    busy(true);
+    follow(job.job_id, "render", (result) => finished(result));
   } catch (err) {
     $("client-hint").textContent = err.message;
   }
@@ -1249,7 +1311,6 @@ async function loadAlerts() {
       note.onclick = () => { window.focus(); if (item.url) window.open(item.url, "_blank", "noopener"); };
     });
   }
-  if (lastAlert !== null && newest !== lastAlert) loadTodo();
   if (newest !== lastAlert && !$("alerts").hidden) drawAlerts();
   lastAlert = newest;
 }
@@ -1286,10 +1347,9 @@ async function start() {
   guide("paid", "Pick a campaign that pays, or go straight to Video if you already have one.");
   await Promise.all([refresh(), loadAlerts()]); // Settings shows both, also when it is opened first
   route();
-  showClips(info.latest_renders);
-  await loadBoard();
+  await Promise.all([showKit(""), loadBoard()]);
   setInterval(loadBoard, 60000);
-  setInterval(loadAlerts, 20000);
+  setInterval(() => { loadAlerts(); loadTodo(); }, 20000);
   // A phone that wakes up, or a laptop back online, should not wait for the next round.
   const again = () => { if (!document.hidden) { loadBoard(); loadAlerts(); loadTodo(); } };
   window.addEventListener("online", again);
@@ -1306,6 +1366,10 @@ async function loadInfo() {
       return `<option value="${esc(c.name)}">${esc(c.name + (facts.length ? ` (${facts.join(", ")})` : ""))}</option>`;
     }).join("");
   drawClientLists();
+  const kit = $("kits").value;
+  $("kits").innerHTML = info.kits.map((k) => `<option value="${esc(k.slug)}">${esc((k.title || k.slug) + (info.clients[k.client] ? ` (${info.clients[k.client].name})` : ""))}</option>`).join("");
+  if (info.kits.some((k) => k.slug === kit)) $("kits").value = kit;
+  $("kits-label").hidden = info.kits.length < 2;
   $("phone-open").hidden = info.on_phone;
   $("hw").hidden = !info.videotoolbox;
   $("layout").querySelector("[value=auto_speaker]").textContent = "Follow the speaker" + (info.face_finder ? "" : " (needs mediapipe, see Settings)");
@@ -1364,6 +1428,26 @@ def _lan_address() -> str:
         return probe.getsockname()[0]
 
 
+def _acceptable(found: dict[str, Any], brand: Brand, count: int) -> tuple[list[ClipCandidate], str]:
+    """Leave out clips in which something is said that the client never wants. Also returns a remark."""
+    clips: list[ClipCandidate] = found["candidates"]
+    if not found["segments"]:
+        listen = " Listen for words this client does not want." if brand.never else ""
+        return clips[:count], f"It has no subtitles, so the clips have no captions.{listen}"
+    if not brand.never:
+        return clips[:count], ""
+    good, words = [], []
+    for clip in clips:
+        said = " ".join(s.text for s in found["segments"] if s.start < clip.end and s.end > clip.start)
+        word = brand.unwanted(said)
+        if word:
+            words.append(word)
+        else:
+            good.append(replace(clip, rank=len(good) + 1))
+    note = f"Left out {amount(len(words), 'moment')} about {', '.join(sorted(set(words)))}." if words else ""
+    return good[:count], note
+
+
 def _reminders(post: dict[str, Any], url: str) -> list[tuple[float, str, str, str, str]]:
     """Return the reminders for a new post: the campaign's deadline, then the results."""
     app, title = post["platform"], post["title"][:120]
@@ -1381,6 +1465,12 @@ def _reminders(post: dict[str, Any], url: str) -> list[tuple[float, str, str, st
         soon = f"10 minutes left to submit your {app} link: {title}"
         reminders.insert(0, (post["at"] + 20 * 60, "deadline", soon, late, url))
     return reminders
+
+
+def _client_slug(client: str, file: Path) -> str:
+    """Name the output folder of a client's file. With the date, because names like final.mp4 come again."""
+    day = time.strftime("%y%m%d", time.localtime(file.stat().st_mtime))
+    return slugify(f"{slugify(client, 14)}-{slugify(file.stem, 20)}-{day}")
 
 
 def _check_settings(wish: dict[str, Any]) -> dict[str, Any]:
@@ -1423,6 +1513,7 @@ class StudioState:
         self.notifier = Notifier(self.work_dir / "notifications.json")
         self.board = Board(self.root, self.notifier)
         self.ledger = Ledger(self.root)
+        self.channels = ChannelWatch(self.work_dir / "channels.json")
         self.settings_path = self.work_dir / "settings.json"
         self.settings = dict(SETTINGS)
         if self.settings_path.is_file():
@@ -1472,12 +1563,17 @@ class StudioState:
 
     def update_job(self, jid: str, status: str, message: str, result: Any = None) -> None:
         with self.lock:
-            self.jobs[jid] = {"status": status, "message": message, "result": result}
+            label = self.jobs.get(jid, {}).get("label", "")
+            self.jobs[jid] = {"status": status, "message": message, "result": result, "label": label}
 
-    def start_job(self, message: str, work: Callable[[Callable[[str], None]], Any], alert: bool = False) -> str:
-        """Run ``work`` in the background and return the job's id. ``work`` gets a progress function."""
+    def start_job(self, message: str, work: Callable[[Callable[[str], None]], Any], label: str = "") -> str:
+        """Run ``work`` in the background and return the job's id. ``work`` gets a progress function.
+
+        ``label`` names the video. With it, the helper shows the progress and a failure raises an alert.
+        """
         jid = uuid.uuid4().hex[:10]
-        self.update_job(jid, "running", message)
+        with self.lock:
+            self.jobs[jid] = {"status": "running", "message": message, "result": None, "label": label}
 
         def run() -> None:
             try:
@@ -1488,9 +1584,10 @@ class StudioState:
                 self.update_job(jid, "done", "Done.", result)
             except Exception as exc:
                 self.update_job(jid, "error", str(exc))
-                if alert:
+                if label:
                     reason = str(exc)[:300]  # may name folders, so the phone service does not get it
-                    self.notifier.add("clip", "Could not make the clips", reason, push="Open the Studio to see why.")
+                    title = f"Could not make clips from {label}"
+                    self.notifier.add("clip", title, reason, push="Open the Studio to see why.")
 
         threading.Thread(target=run, daemon=True).start()
         return jid
@@ -1502,13 +1599,18 @@ class StudioState:
         campaign: Optional[Campaign],
         top_n: int,
         use_ollama: bool = False,
+        slug: str = "",
     ) -> dict[str, Any]:
         """Find a video's best moments. Returns everything the render step needs."""
         min_sec, max_sec = clip_limits(campaign)
         say("Getting the video...")
         ingest = ingest_source(source, work_dir=self.work_dir)
+        if slug:
+            ingest = replace(ingest, slug=slug)
         meta = probe_video(ingest.video_path)
         cache = self.work_dir / f"{ingest.slug}.transcript.json"
+        if cache.is_file() and cache.stat().st_mtime < ingest.video_path.stat().st_mtime:
+            cache.unlink()  # from an older video with the same name
         segments: list[TranscriptSegment] = []
         if ingest.subtitle_path or has_mlx_whisper() or has_faster_whisper() or cache.is_file():
             say("Extracting transcript & timestamps...")
@@ -1549,8 +1651,9 @@ class StudioState:
         client: str,
         options: dict[str, bool],
         banners: Optional[dict[str, str]] = None,
+        note: str = "",
     ) -> dict[str, Any]:
-        """Render the picked moments and write their publish kit."""
+        """Render the picked moments, write their publish kit and, for a client, the review page."""
         layout = layout if layout in LAYOUTS else "blur"
         ingest, meta, campaign = found["ingest"], found["meta"], found["campaign"]
         brand: Brand = load_brands(self.root).get(client, PLAIN)
@@ -1558,7 +1661,7 @@ class StudioState:
         rendered_items = []
         for idx, cand in enumerate(picks, start=1):
             say(f"Rendering clip #{cand.rank} ({idx}/{len(picks)})...")
-            banner_text = (banners or {}).get(str(cand.rank), cand.suggested_title)
+            banner_text = (banners or {}).get(str(cand.rank), cand.banner)
             clip = render_clip(
                 source_video=ingest.video_path,
                 candidate=cand,
@@ -1582,36 +1685,129 @@ class StudioState:
                 item["campaign_url"] = campaign.url
             rendered_items.append(item)
 
+        title = ingest.title or ingest.video_path.name
         kit = {
             "source": str(ingest.video_path),
+            "title": title,
             "slug": ingest.slug,
             "layout": layout,
             "client": client if brand is not PLAIN else "",
+            "note": note,
             "campaign": campaign.to_dict() if campaign else None,
             "rendered_clips": rendered_items,
         }
         text = json.dumps(kit, indent=2, ensure_ascii=False)
         (out_dir / "publish_kit.json").write_text(text, encoding="utf-8")
-        ready = "1 clip is ready" if len(picks) == 1 else f"{len(picks)} clips are ready"
-        self.notifier.add("clip", ready, f"From {ingest.video_path.name}.")
-        return {"rendered": rendered_items, "output_dir": str(out_dir)}
+        (out_dir / "review.sent").unlink(missing_ok=True)
+        clips, verb = amount(len(picks), "clip"), "is" if len(picks) == 1 else "are"
+        if kit["client"]:
+            build_review(rendered_items, brand, out_dir, title)
+            body = f"From {title}. Watch before you send the review page. {note}".strip()
+            self.notifier.add("clip", f"{clips} for {brand.name} {verb} ready", body)
+        else:
+            self.notifier.add("clip", f"{clips} {verb} ready", f"From {title}.")
+        return {"rendered": rendered_items, "output_dir": str(out_dir), "source": str(ingest.video_path)}
+
+    def whole_job(
+        self,
+        say: Callable[[str], None],
+        source: str,
+        count: int,
+        campaign: Optional[Campaign],
+        client: str,
+        slug: str = "",
+    ) -> dict[str, Any]:
+        """Do everything for one video in the saved style: find the best moments, then render them."""
+        style, brand = self.settings, load_brands(self.root).get(client, PLAIN)
+        # Look for some more when the client may not want all of them.
+        found = self.analyze(say, source, campaign, count + (5 if brand.never else 0), slug=slug)
+        picks, note = _acceptable(found, brand, count)
+        if not picks:
+            low, high = found["limits"]
+            raise ValueError(note or f"No clip of {low:g} to {high:g} s fits this video. Try a longer one.")
+        options = {name: style[name] for name in RENDER_OPTIONS}
+        return self.render(say, found, picks, style["layout"], client, options, note=note)
 
     def make_clips(self, source: str, count: int) -> str:
-        """Start the whole job in the saved style: find the best moments, then render them."""
+        """Start on a video with the campaign and client that were picked last."""
 
         def work(say: Callable[[str], None]) -> dict[str, Any]:
-            style = self.settings
-            campaign = None
-            if style["campaign"]:
-                campaign = find_campaign(self.board.campaigns(), style["campaign"])
-            found = self.analyze(say, source, campaign, count)
-            if not found["candidates"]:
-                low, high = found["limits"]
-                raise ValueError(f"No clip of {low:g} to {high:g} s fits this video. Try a longer one.")
-            options = {name: style[name] for name in RENDER_OPTIONS}
-            return self.render(say, found, found["candidates"], style["layout"], style["client"], options)
+            name = self.settings["campaign"]
+            campaign = find_campaign(self.board.campaigns(), name) if name else None
+            return self.whole_job(say, source, count, campaign, self.settings["client"])
 
-        return self.start_job("Getting the video...", work, alert=True)
+        return self.start_job("Getting the video...", work, source if is_url(source) else Path(source).name)
+
+    def clip_client_file(self, client: str, path: str) -> str:
+        """Start on a video file that a client sent."""
+        brand, file = load_brands(self.root)[client], Path(path)
+
+        def work(say: Callable[[str], None]) -> dict[str, Any]:
+            return self.whole_job(say, path, brand.per_video, None, client, _client_slug(client, file))
+
+        return self.start_job("Getting the video...", work, f"{file.name} for {brand.name}")
+
+    def clip_channel_video(self, client: str, video: dict[str, str], patient: bool = True) -> str:
+        """Start on a video from a client's channel.
+
+        When ``patient``, the next checks try again after a failed download, and also while a stream
+        is running or YouTube has not written the subtitles yet. Only the last failure raises an alert.
+        """
+        brand, link, watch = load_brands(self.root)[client], WATCH + video["id"], self.channels
+        label = f"{video['title']} for {brand.name}"
+        watch.queued.add(video["id"])
+
+        def work(say: Callable[[str], None]) -> Optional[dict[str, Any]]:
+            try:
+                info = read_link(link)
+                if patient and not info.finished:
+                    watch.waiting[video["id"]] = f"{label}: not over yet, so I look again later."
+                    return None
+                can_listen = has_mlx_whisper() or has_faster_whisper()
+                if patient and not info.subtitles and not can_listen and watch.subtitles_may_come(video):
+                    watch.waiting[video["id"]] = f"{label}: waiting for YouTube to write the subtitles."
+                    return None
+                watch.waiting.pop(video["id"], None)
+                if patient and info.seconds > MAX_AUTO_SEC:
+                    raise ValueError("It is longer than 4 hours. To clip it anyway, paste its link into the helper.")
+                result = self.whole_job(say, link, brand.per_video, None, client)
+                watch.finish(client, video["id"])
+                self._delete_old_downloads(client, Path(result["source"]).stem)
+                return result
+            except ValueError:  # trying again would not help
+                watch.finish(client, video["id"])
+                raise
+            except Exception:
+                if patient and not watch.give_up(client, video["id"]):
+                    return None
+                watch.finish(client, video["id"])
+                raise
+            finally:
+                watch.queued.discard(video["id"])
+
+        return self.start_job("Getting the video...", work, label)
+
+    def _delete_old_downloads(self, client: str, newest: str) -> None:
+        """Keep only the last videos of a channel, because a weekly podcast would fill the disk."""
+        for old in self.channels.outdated_downloads(client, newest):
+            for file in (self.work_dir / "downloads").glob(f"{old}.*"):
+                file.unlink(missing_ok=True)
+
+    def save_client(self, form: dict[str, Any]) -> Brand:
+        """Create or change a client. A new channel is looked up on YouTube first."""
+        old = load_brands(self.root).get(slugify(str(form.get("name", ""))), PLAIN)
+        link = str(form.get("channel", old.channel)).strip()
+        channel_id = old.channel_id
+        if link != old.channel:
+            channel_id = find_channel(link) if link else ""
+        brand = save_brand(self.root, {**form, "channel": link, "channel_id": channel_id})
+        (self.inbox_dir / brand.slug).mkdir(exist_ok=True)
+        if channel_id and channel_id != old.channel_id:
+            try:
+                self.channels.start(brand.slug, channel_id)
+            except OSError:
+                pass  # the next check does it
+        return brand
 
     def may_open(self, source: str) -> bool:
         """Say whether this is a real link or a listed inbox video. Phones may not open anything else."""
@@ -1619,41 +1815,84 @@ class StudioState:
 
     def waiting_videos(self) -> list[dict[str, Any]]:
         """Return the inbox videos that have no clips yet, newest first."""
-        return [
-            video
-            for video in self.list_inbox()
-            if not (self.output_dir / slugify(Path(video["name"]).stem) / "publish_kit.json").is_file()
-        ]
+        return [v for v in self.list_inbox() if self._needs_clips(v["path"], slugify(Path(v["path"]).stem))]
+
+    def _needs_clips(self, path: str, slug: str) -> bool:
+        kit = self.output_dir / slug / "publish_kit.json"
+        return not kit.is_file() or kit.stat().st_mtime < Path(path).stat().st_mtime
 
     def check_inbox(self) -> None:
-        """Start on every waiting video once its size has stopped growing, but only once."""
-        for video in self.waiting_videos():
+        """Start on every new video file once its size has stopped growing, but only once.
+
+        Files in a client's folder always start. The inbox itself has a switch in Settings.
+        """
+        found: list[tuple[dict[str, Any], str]] = []
+        if self.settings["auto_clips"]:
+            found += [(video, "") for video in self.waiting_videos()]
+        for client in load_brands(self.root):
+            for video in self.list_inbox(client):
+                if self._needs_clips(video["path"], _client_slug(client, Path(video["path"]))):
+                    found.append((video, client))
+        for video, client in found:
             path, size = video["path"], video["bytes"]
-            finished = self.inbox_sizes.get(path) == size
+            complete = self.inbox_sizes.get(path) == size
             self.inbox_sizes[path] = size
-            if finished and (path, size) not in self.auto_started:
-                self.auto_started.add((path, size))
+            if not complete or (path, size) in self.auto_started:
+                continue
+            self.auto_started.add((path, size))
+            if client:
+                self.clip_client_file(client, path)
+            else:
                 self.make_clips(path, DEFAULT_CLIPS)
 
+    def check_channels(self) -> None:
+        """Start on the new videos of every client's channel."""
+        for client, brand in load_brands(self.root).items():
+            if not brand.channel_id:
+                continue
+            try:
+                for video in self.channels.new_videos(client, brand.channel_id):
+                    self.clip_channel_video(client, video)
+            except OSError:
+                pass  # offline, or YouTube has a problem. Settings shows when it last worked.
+
     def keep_clipping(self) -> None:
-        """Make clips by itself while that is switched on in Settings."""
+        """Look for new videos forever, in the inbox folder and on the channels of clients."""
         while True:
             time.sleep(INBOX_CHECK_SEC)
-            if self.settings["auto_clips"]:
-                try:
-                    self.check_inbox()
-                except OSError as exc:  # a file moved away while it was being looked at
-                    print(f"Could not check the inbox folder: {exc}")
+            try:
+                self.check_inbox()
+                self.check_channels()
+            except Exception as exc:  # one bad file must not stop the next video
+                print(f"Could not look for new videos: {exc}")
 
     def facts(self) -> dict[str, Any]:
         """Collect what the helper needs to know."""
-        kit = self.latest_kit()
-        clips = [{**clip, "source": kit["source"]} for clip in kit.get("rendered_clips", [])]
-        posts = self.ledger.posts
+        kits, brands, posts = self.recent_kits(), load_brands(self.root), self.ledger.posts
+        latest = kits[0] if kits and not kits[0].get("client") else {}
+        clips = [{**clip, "source": latest["source"]} for clip in latest.get("rendered_clips", [])]
         settled = time.time() - RESULT_DAYS * 86400
+        with self.lock:
+            busy = [job for job in self.jobs.values() if job["status"] == "running" and job["label"]]
         return {
             "inbox": self.list_inbox(),
             "waiting": self.waiting_videos(),
+            "working": [
+                *(f"Working on {job['label']}: {job['message']}" for job in busy),
+                *self.channels.waiting.values(),
+            ],
+            "reviews": [
+                {
+                    "slug": kit["slug"],
+                    "title": kit["title"],
+                    "client": brands[kit["client"]].name,
+                    "clips": len(kit["rendered_clips"]),
+                    "note": kit["note"],
+                }
+                for kit in kits
+                if kit.get("client") in brands and "title" in kit and not kit["sent"]
+            ],
+            "channels": [brand.name for brand in brands.values() if brand.channel_id],
             "unposted": sum(not any(same_moment(clip, post) for post in posts) for clip in clips),
             "unrated": sum(post["views"] is None and post["at"] < settled for post in posts),
             "results": self.ledger.view(),
@@ -1663,11 +1902,14 @@ class StudioState:
             "min_rate": float(self.settings["board_rate"]),
         }
 
-    def list_inbox(self) -> list[dict[str, Any]]:
-        """Return the videos in the inbox folder, newest first."""
+    def list_inbox(self, client: str = "") -> list[dict[str, Any]]:
+        """Return the videos in the inbox folder, or in one client's folder there, newest first."""
         exts = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
+        folder = self.inbox_dir / client
+        if not folder.is_dir():
+            return []
         out = []
-        for path in sorted(self.inbox_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        for path in sorted(folder.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
             if path.is_file() and path.suffix.lower() in exts:
                 out.append(
                     {
@@ -1678,19 +1920,32 @@ class StudioState:
                 )
         return out
 
-    def latest_kit(self) -> dict[str, Any]:
-        """Return the newest publish kit, or {} before the first render."""
-        kits = sorted(
-            self.output_dir.glob("*/publish_kit.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if not kits:
-            return {}
-        try:
-            return json.loads(kits[0].read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
+    def recent_kits(self) -> list[dict[str, Any]]:
+        """Return the newest publish kits, newest first. ``sent`` says if the client got the review page."""
+        paths = sorted(self.output_dir.glob("*/publish_kit.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        kits = []
+        for path in paths[:RECENT_KITS]:
+            try:
+                kit = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            kits.append({**kit, "slug": path.parent.name, "sent": (path.parent / "review.sent").is_file()})
+        return kits
+
+    def kit(self, slug: str) -> dict[str, Any]:
+        """Return one publish kit. Raises ValueError for anything else than a folder in output/."""
+        path = self.output_dir / slug / "publish_kit.json"
+        if slug != slugify(slug) or not path.is_file():
+            raise ValueError("those clips are no longer there, so make them again")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def review_page(self, slug: str) -> Path:
+        """Build the review page of one publish kit and note that the client gets it now."""
+        kit, folder = self.kit(slug), self.output_dir / slug
+        brand = load_brands(self.root).get(kit.get("client", ""), PLAIN)
+        page = build_review(kit["rendered_clips"], brand, folder, kit.get("title", ""))
+        (folder / "review.sent").touch()
+        return page
 
     def is_allowed_video(self, target: Path) -> bool:
         """Say whether a file lies in the output folder."""
@@ -1839,7 +2094,12 @@ def _make_handler(state: StudioState):
                         "pip": f"{sys.executable} -m pip install",
                         "settings": state.settings,
                         "clients": {
-                            slug: {**vars(brand), "own_font": bool(brand.font) and brand.font not in fonts()}
+                            slug: {
+                                **vars(brand),
+                                "own_font": bool(brand.font) and brand.font not in fonts(),
+                                "folder": str(state.inbox_dir / slug),
+                                "watch": state.channels.view(slug) if brand.channel_id else None,
+                            }
                             for slug, brand in load_brands(state.root).items()
                         },
                         "fonts": list(fonts()),
@@ -1853,7 +2113,10 @@ def _make_handler(state: StudioState):
                         "faster_whisper": has_faster_whisper(),
                         "campaigns": [c.to_dict() for c in state.board.campaigns()],
                         "inbox_files": state.list_inbox(),
-                        "latest_renders": state.latest_kit().get("rendered_clips", []),
+                        "kits": [
+                            {name: kit.get(name, "") for name in ("slug", "title", "client")}
+                            for kit in state.recent_kits()
+                        ],
                     },
                 )
                 return
@@ -1881,6 +2144,15 @@ def _make_handler(state: StudioState):
 
             if parsed.path == "/api/helper":
                 self._send_json(200, {"todo": todo(state.facts())})
+                return
+
+            if parsed.path == "/api/kit":
+                try:
+                    kit = state.kit(query.get("slug", ""))
+                except ValueError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                self._send_json(200, {"clips": kit["rendered_clips"], "note": kit.get("note", "")})
                 return
 
             if parsed.path == "/api/client/preview":
@@ -1985,8 +2257,18 @@ def _make_handler(state: StudioState):
             if path == "/api/client":
                 if not has_pillow():
                     raise ValueError("Pillow is missing, see System check in Settings")
-                brand = save_brand(state.root, body)
-                self._send_json(200, {"client": brand.slug})
+                try:
+                    self._send_json(200, {"client": state.save_client(body).slug})
+                except (RuntimeError, OSError) as exc:  # YouTube, the network or yt-dlp
+                    self._send_json(502, {"error": f"The channel could not be looked up: {exc}"})
+                return
+
+            if path == "/api/client/newest":
+                client = str(body.get("client", ""))
+                newest = (state.channels.view(client) or {}).get("newest")
+                if client not in load_brands(state.root) or not newest:
+                    raise ValueError("this client has no channel with videos")
+                self._send_json(202, {"job_id": state.clip_channel_video(client, newest, patient=False)})
                 return
 
             if path == "/api/check":
@@ -2027,11 +2309,7 @@ def _make_handler(state: StudioState):
                 return
 
             if path == "/api/review":
-                first = Path(str(body.get("path", "")))
-                state.find_clip(str(first))
-                kit = json.loads((first.parent / "publish_kit.json").read_text(encoding="utf-8"))
-                brand = load_brands(state.root).get(kit.get("client", ""), PLAIN)
-                self._send_json(200, {"path": str(build_review(kit["rendered_clips"], brand, first.parent))})
+                self._send_json(200, {"path": str(state.review_page(str(body.get("slug", ""))))})
                 return
 
             if path == "/api/analyze":
@@ -2085,7 +2363,7 @@ def _make_handler(state: StudioState):
                 job_id = state.start_job(
                     f"Rendering 0/{len(picks)} clips...",
                     lambda say: state.render(say, sess, picks, layout, client, options, banners),
-                    alert=True,
+                    label=sess["ingest"].title,
                 )
                 self._send_json(202, {"job_id": job_id})
                 return

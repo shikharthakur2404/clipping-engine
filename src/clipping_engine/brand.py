@@ -38,11 +38,19 @@ class Brand:
     font: str = ""  # a name from fonts(), or the client's own font file
     logo: str = ""
     corner: str = "top-left"
-    never: str = ""  # things this client never wants clipped
+    never: str = ""  # words this client never wants clipped, separated by commas
+    channel: str = ""  # their YouTube channel, the way the user entered it
+    channel_id: str = ""
+    per_video: int = 5  # clips to make from each new video
 
     @property
     def slug(self) -> str:
         return slugify(self.name)
+
+    def unwanted(self, said: str) -> str:
+        """Return the first unwanted word that is said, or "". "lawsuit" also finds "lawsuits"."""
+        words = (word.strip() for word in re.split(r"[,;\n]", self.never))
+        return next((w for w in words if w and re.search(rf"(?<!\w){re.escape(w)}", said, re.I)), "")
 
 
 PLAIN = Brand()
@@ -125,7 +133,18 @@ def save_brand(root: Path, form: dict[str, Any]) -> Brand:
     font = str(form.get("font", brand.font))
     if font not in ("", brand.font, *fonts()):
         raise ValueError("unknown font")
-    brand = replace(brand, corner=corner, font=font, never=str(form.get("never", brand.never))[:1000])
+    channel_id = str(form.get("channel_id", brand.channel_id))
+    if not re.fullmatch(r"(UC[\w-]{22})?", channel_id):
+        raise ValueError("that is not a YouTube channel")
+    brand = replace(
+        brand,
+        corner=corner,
+        font=font,
+        never=str(form.get("never", brand.never))[:1000],
+        channel=str(form.get("channel", brand.channel))[:200],
+        channel_id=channel_id,
+        per_video=max(1, min(10, int(form.get("per_video", brand.per_video)))),
+    )
 
     folder = root / "clients" / brand.slug
     folder.mkdir(parents=True, exist_ok=True)
