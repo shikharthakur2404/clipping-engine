@@ -1,22 +1,40 @@
-"""Unified CLI for clipping-engine v0.2."""
+"""Unified CLI for clipping-engine."""
 
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import shutil
 import sys
 from pathlib import Path
 from typing import Optional
 
-from clipping_engine.compliance import audit_rendered_clip
-from clipping_engine.hooks import build_fallback_candidates, rank_clip_candidates
+from clipping_engine import __version__
+from clipping_engine.compliance import (
+    audit_rendered_clip,
+    clip_limits,
+    find_campaign,
+    load_campaigns,
+    post_caption,
+)
+from clipping_engine.feedback import (
+    learn_hook_weights,
+    load_hook_weights,
+    load_metrics,
+    save_hook_weights,
+)
+from clipping_engine.hooks import HOOK_TAGS, OLLAMA_MODEL, has_ollama_model, select_clips
 from clipping_engine.ingest import ingest_source, probe_video
 from clipping_engine.overlays import has_pillow
-from clipping_engine.render import has_subtitle_burn_support, has_videotoolbox, render_clip
+from clipping_engine.render import (
+    LAYOUTS,
+    has_subtitle_burn_support,
+    has_videotoolbox,
+    render_clip,
+)
 from clipping_engine.scenes import detect_scene_cuts, has_scenedetect
 from clipping_engine.studio import start_studio
+from clipping_engine.tracking import face_backend
 from clipping_engine.transcribe import has_faster_whisper, has_mlx_whisper, transcribe_video
 from clipping_engine.watcher import watch_inbox
 
@@ -26,18 +44,23 @@ def _project_root() -> Path:
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
+    on_mac = sys.platform == "darwin"
+    faces = face_backend()
     checks = {
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "ffprobe": shutil.which("ffprobe") is not None,
         "yt-dlp": shutil.which("yt-dlp") is not None,
-        "h264_videotoolbox (M1 HW)": has_videotoolbox(),
         "Pillow burn-in overlays": has_pillow(),
+        "Auto Speaker face finder": faces is not None,
         "ffmpeg libass (optional)": has_subtitle_burn_support(),
-        "mlx-whisper (M1 Metal opt)": has_mlx_whisper(),
         "faster-whisper (optional)": has_faster_whisper(),
         "scenedetect (optional)": has_scenedetect(),
+        "Ollama re-rank (optional)": has_ollama_model(),
     }
-    print("=== clipping-engine v0.2 toolchain doctor ===")
+    if on_mac:
+        checks["h264_videotoolbox (M1 HW)"] = has_videotoolbox()
+        checks["mlx-whisper (M1 Metal opt)"] = has_mlx_whisper()
+    print(f"=== clipping-engine v{__version__} toolchain doctor ===")
     required_ok = True
     for name, ok in checks.items():
         status = "OK" if ok else "MISSING"
@@ -45,20 +68,48 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         if name in {"ffmpeg", "ffprobe", "yt-dlp"} and not ok:
             required_ok = False
     if not required_ok:
-        print("\nInstall missing required tools before running.")
+        fix = "brew install ffmpeg yt-dlp" if on_mac else "winget install Gyan.FFmpeg yt-dlp.yt-dlp"
+        print(f"\nInstall missing required tools before running. For example: {fix}")
         return 1
-    if checks["h264_videotoolbox (M1 HW)"]:
-        print("\nTurbo: Apple Silicon VideoToolbox hardware encoding ENABLED.")
+    print()
+    if on_mac and checks["h264_videotoolbox (M1 HW)"]:
+        print("Turbo: Apple Silicon VideoToolbox hardware encoding ENABLED.")
     if checks["Pillow burn-in overlays"]:
         print("Captions: Pillow RGBA Frame-1 Hook Banner + bold captions ENABLED (no libass needed).")
-    if not checks["mlx-whisper (M1 Metal opt)"]:
-        print("Note: Uses .vtt/.srt captions (0 compute). For raw MP4s without captions: pip install mlx-whisper")
+    # Name this exact Python: the Mac launcher uses /usr/bin/python3, not Homebrew's.
+    pip = f"{sys.executable} -m pip install"
+    if faces == "mediapipe":
+        print("Auto Speaker: mediapipe reads the lips to find who is talking.")
+    else:
+        print(f"Auto Speaker: {faces or 'center crop only'}. To track lips: {pip} mediapipe")
+    whisper = "mlx-whisper" if on_mac else "faster-whisper"
+    if not (has_mlx_whisper() or has_faster_whisper()):
+        print(f"Note: Uses .vtt/.srt captions (0 compute). For raw MP4s without captions: {pip} {whisper}")
+    if not checks["Ollama re-rank (optional)"]:
+        print(f"Note: --ollama needs a running Ollama and: ollama pull {OLLAMA_MODEL}")
     return 0
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
     root = Path(args.workdir).resolve() if args.workdir else _project_root()
     work_dir = root / "work"
+    campaign = None
+    if args.campaign is not None:
+        try:
+            campaign = find_campaign(load_campaigns(root / "data" / "campaigns.csv"), args.campaign)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        print(f"Campaign: {campaign.name}")
+        for warning in campaign.warnings:
+            print(f"  Warning: {warning}")
+    min_sec, max_sec = clip_limits(campaign)
+    min_sec = args.min_sec if args.min_sec is not None else min_sec
+    max_sec = args.max_sec if args.max_sec is not None else max_sec
+    if min_sec > max_sec:
+        print(f"The minimum length ({min_sec:g}s) is above the maximum ({max_sec:g}s).", file=sys.stderr)
+        return 2
+
     ingest = ingest_source(args.source, work_dir=work_dir, language=args.language)
     meta = probe_video(ingest.video_path)
 
@@ -76,21 +127,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
 
     cuts = [] if args.skip_scenes else detect_scene_cuts(ingest.video_path, threshold=args.scene_threshold)
-    if segments:
-        candidates = rank_clip_candidates(
-            segments=segments,
-            video_duration=meta.duration,
-            scene_cuts=cuts,
-            min_clip_sec=args.min_sec,
-            max_clip_sec=args.max_sec,
-            top_n=args.top_n,
-        )
-    else:
-        candidates = build_fallback_candidates(
-            video_duration=meta.duration,
-            clip_sec=min(35.0, args.max_sec),
-            top_n=args.top_n,
-        )
+    candidates = select_clips(
+        video_path=ingest.video_path,
+        meta=meta,
+        segments=segments,
+        scene_cuts=cuts,
+        top_n=args.top_n,
+        min_clip_sec=min_sec,
+        max_clip_sec=max_sec,
+        hook_weights=load_hook_weights(root / "data" / "hook_weights.json"),
+        use_ollama=args.ollama,
+    )
 
     if args.only_ranks:
         keep = {int(x) for x in args.only_ranks.split(",") if x.strip()}
@@ -103,6 +150,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     for cand in candidates:
         if args.dry_run:
             continue
+        banner_text = args.hook_text if args.hook_text is not None else cand.suggested_title
         clip = render_clip(
             source_video=ingest.video_path,
             candidate=cand,
@@ -112,17 +160,27 @@ def _cmd_run(args: argparse.Namespace) -> int:
             burn_captions=not args.no_captions,
             has_audio=meta.has_audio,
             jump_cuts=not args.no_jump_cuts,
-            hook_banner_text=args.hook_text if args.hook_text is not None else cand.suggested_title,
+            hook_banner_text=banner_text,
             punch_zoom=args.punch_zoom,
             prefer_hw=not args.software_encode,
+            opening_punch=args.opening_punch,
+            progress_bar=args.progress_bar,
+            vignette=args.vignette,
+            scene_cuts=cuts,
+            min_duration=(campaign.min_sec or 0.0) if campaign else 0.0,
         )
+        if clip.layout != args.layout:
+            print(f"  Clip #{cand.rank}: no face to follow, so it uses the center crop.")
         item = clip.to_dict()
         item["compliance"] = audit_rendered_clip(
             Path(clip.video_path),
-            min_sec=max(5.0, args.min_sec * 0.5),
-            max_sec=max(65.0, args.max_sec + 5.0),
+            min_sec=max(5.0, min_sec * 0.5),
+            max_sec=max(65.0, max_sec + 5.0),
             require_audio=meta.has_audio,
+            campaign=campaign,
         ).to_dict()
+        if campaign is not None:
+            item["post_caption"] = post_caption(banner_text or cand.suggested_title, campaign)
         rendered.append(item)
 
     kit = {
@@ -132,6 +190,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "scene_cuts_detected": len(cuts),
         "transcript_segments": len(segments),
         "layout": args.layout,
+        "campaign": campaign.to_dict() if campaign else None,
         "candidates": [c.to_dict() for c in candidates],
         "rendered_clips": rendered,
     }
@@ -154,35 +213,45 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(_args: argparse.Namespace) -> int:
-    root = _project_root()
-    campaigns_csv = root / "data" / "campaigns.csv"
-    metrics_csv = root / "data" / "metrics.csv"
+    data_dir = _project_root() / "data"
+    campaigns = load_campaigns(data_dir / "campaigns.csv")
+    clips, warnings = load_metrics(data_dir / "metrics.csv")
+    total_payout = sum(c.payout_usd for c in clips)
 
-    active_campaigns = 0
-    if campaigns_csv.is_file():
-        with campaigns_csv.open(encoding="utf-8", newline="") as fh:
-            for row in csv.DictReader(fh):
-                if row.get("status", "").strip().lower() not in {"", "template", "closed"}:
-                    active_campaigns += 1
-
-    clips_posted = 0
-    total_views = 0
-    total_payout = 0.0
-    if metrics_csv.is_file():
-        with metrics_csv.open(encoding="utf-8", newline="") as fh:
-            for row in csv.DictReader(fh):
-                if row.get("notes", "").strip() == "template_row":
-                    continue
-                clips_posted += 1
-                total_views += int(row.get("views") or 0)
-                total_payout += float(row.get("payout_usd") or 0.0)
-
-    print("=== clipping-engine v0.2 status ===")
-    print(f"  Active campaigns : {active_campaigns}")
-    print(f"  Clips logged     : {clips_posted}")
-    print(f"  Total views      : {total_views:,}")
+    print(f"=== clipping-engine v{__version__} status ===")
+    for campaign in campaigns:
+        warnings.extend(f"{campaign.name}: {w}" for w in campaign.warnings)
+    for warning in warnings:
+        print(f"  Warning: {warning}")
+    print(f"  Active campaigns : {len(campaigns)}")
+    print(f"  Clips logged     : {len(clips)}")
+    print(f"  Total views      : {sum(c.views for c in clips):,.0f}")
     print(f"  Total payout USD : ${total_payout:,.2f} (split: ${total_payout / 2:,.2f} each)")
     print("  Monthly goal     : €5,000 gross (€2,500 each)")
+    return 0
+
+
+def _cmd_learn(_args: argparse.Namespace) -> int:
+    data_dir = _project_root() / "data"
+    clips, warnings = load_metrics(data_dir / "metrics.csv")
+    for warning in warnings:
+        print(f"Warning: {warning}")
+    if not clips:
+        print("Nothing to learn from yet. Log views, payout_usd and hook_type in data/metrics.csv first.")
+        return 0
+
+    results = learn_hook_weights(clips)
+    print(f"=== hook results from {len(clips)} posted clips ===")
+    print(f"  {'hook_type':20s} {'clips':>5s} {'avg views':>10s} {'payout $':>9s} {'weight':>7s}")
+    for r in results:
+        print(f"  {r.tag:20s} {r.clips:5d} {r.avg_views:10,.0f} {r.payout_usd:9,.2f} {r.weight:7.2f}")
+    unknown = [r.tag for r in results if r.tag not in HOOK_TAGS]
+    if unknown:
+        print(f"Not learned, because the scorer has no such tag: {', '.join(unknown)}")
+        print(f"Copy tags from 'reasons' in publish_kit.json: {', '.join(HOOK_TAGS)}")
+    weights_path = data_dir / "hook_weights.json"
+    save_hook_weights(results, len(clips), weights_path)
+    print(f"Saved -> {weights_path} (used by run, studio and watch)")
     return 0
 
 
@@ -196,6 +265,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat = sub.add_parser("status", help="Summarize campaigns and payout metrics.")
     p_stat.set_defaults(func=_cmd_status)
 
+    p_learn = sub.add_parser("learn", help="Turn data/metrics.csv results into hook weights.")
+    p_learn.set_defaults(func=_cmd_learn)
+
     p_stu = sub.add_parser("studio", help="Launch local Web Studio UI (http://127.0.0.1:8787).")
     p_stu.add_argument("--port", type=int, default=8787)
     p_stu.add_argument("--no-browser", action="store_true")
@@ -203,7 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wat = sub.add_parser("watch", help="Watch inbox/ and auto-render dropped MP4 files.")
     p_wat.add_argument("--top-n", type=int, default=3)
-    p_wat.add_argument("--layout", choices=["blur", "crop"], default="blur")
+    p_wat.add_argument("--layout", choices=LAYOUTS, default="blur")
     p_wat.add_argument("--once", action="store_true")
     p_wat.set_defaults(func=_cmd_watch)
 
@@ -214,15 +286,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--whisper-model", default="base", help="Whisper model size (mlx/faster).")
     p_run.add_argument("--top-n", type=int, default=5, help="Number of vertical clips to extract.")
     p_run.add_argument("--only-ranks", help="Comma-separated candidate ranks to render (e.g. 1,3,5).")
-    p_run.add_argument("--min-sec", type=float, default=20.0, help="Minimum clip length in seconds.")
-    p_run.add_argument("--max-sec", type=float, default=58.0, help="Maximum clip length in seconds.")
-    p_run.add_argument("--layout", choices=["blur", "crop"], default="blur", help="9:16 layout mode.")
+    p_run.add_argument("--campaign", help="Apply an active campaign from data/campaigns.csv (part of its name).")
+    p_run.add_argument("--min-sec", type=float, help="Minimum clip length (default: campaign brief, else 20).")
+    p_run.add_argument("--max-sec", type=float, help="Maximum clip length (default: campaign brief, else 58).")
+    p_run.add_argument(
+        "--layout",
+        "--crop-mode",
+        choices=LAYOUTS,
+        default="blur",
+        help="9:16 framing. auto_speaker follows whoever is talking.",
+    )
     p_run.add_argument("--scene-threshold", type=float, default=0.35, help="Scene cut threshold (0-1).")
     p_run.add_argument("--skip-scenes", action="store_true", help="Skip scene cut detection.")
     p_run.add_argument("--no-captions", action="store_true", help="Disable burned captions.")
     p_run.add_argument("--no-jump-cuts", action="store_true", help="Disable silence jump-cut trimming.")
     p_run.add_argument("--hook-text", help="Override Frame-1 hook banner text (empty string disables).")
-    p_run.add_argument("--punch-zoom", action="store_true", help="Add 3s subtle zoom pattern interrupt (crop mode).")
+    p_run.add_argument("--punch-zoom", action="store_true", help="Alternate a 6%% zoom every 3s (crop and auto_speaker).")
+    p_run.add_argument("--opening-punch", action="store_true", help="Push in to 1.08x over the first 1.5s.")
+    p_run.add_argument("--progress-bar", action="store_true", help="Animated progress bar along the top edge.")
+    p_run.add_argument("--vignette", action="store_true", help="Subtle dark corners.")
+    p_run.add_argument("--ollama", action="store_true", help=f"Re-rank the top 12 with local {OLLAMA_MODEL}.")
     p_run.add_argument("--software-encode", action="store_true", help="Force libx264 instead of VideoToolbox HW.")
     p_run.add_argument("--dry-run", action="store_true", help="Rank candidates without rendering MP4s.")
     p_run.add_argument("--output", help="Override output directory.")
@@ -232,6 +315,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        # Windows gives redirected output an old code page that cannot print every video title.
+        sys.stdout.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

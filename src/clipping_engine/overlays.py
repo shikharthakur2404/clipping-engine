@@ -6,7 +6,9 @@ and referencing them through a timed FFmpeg concat demuxer stream.
 
 from __future__ import annotations
 
+import io
 import textwrap
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -17,10 +19,14 @@ FONT_CANDIDATES: tuple[str, ...] = (
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "C:/Windows/Fonts/ariblk.ttf",
 )
 
 WIDTH = 1080
 HEIGHT = 1920
+# Captions only ever touch this band (up to 4 lines), so draw and blend that, not the full frame.
+CAPTION_TOP = 1300
+CAPTION_HEIGHT = 380
 
 
 def has_pillow() -> bool:
@@ -34,6 +40,7 @@ def has_pillow() -> bool:
     return True
 
 
+@lru_cache
 def _load_font(size: int):
     from PIL import ImageFont  # type: ignore[import-not-found]
 
@@ -103,18 +110,33 @@ def render_hook_banner_png(hook_text: str, out_path: Path) -> Optional[Path]:
     return out_path
 
 
-def _render_caption_frame(
-    words: list[WordTiming],
-    active_idx: int,
-    out_path: Path,
-    font,
-) -> None:
+def render_vignette_png(out_path: Path) -> Path:
+    """Render a soft corner shadow. Blending this costs about 1/20 of FFmpeg's vignette filter."""
+    from PIL import Image  # type: ignore[import-not-found]
+
+    distance = Image.radial_gradient("L").resize((WIDTH, HEIGHT))  # 0 in the center, 255 in corners
+    shadow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    shadow.putalpha(distance.point([max(0, (v - 150) * 2 // 3) for v in range(256)]))
+    out_path.write_bytes(_png_bytes(shadow))
+    return out_path
+
+
+def _png_bytes(img) -> bytes:
+    out = io.BytesIO()
+    # These files live for one render, so favor speed over size.
+    img.save(out, format="PNG", compress_level=1)
+    return out.getvalue()
+
+
+@lru_cache(maxsize=2048)
+def _caption_png(tokens: tuple[str, ...], active_idx: int) -> bytes:
+    """Draw one caption strip. Cached, so repeated phrases and re-renders are not drawn again."""
     from PIL import Image, ImageDraw  # type: ignore[import-not-found]
 
-    img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    img = Image.new("RGBA", (WIDTH, CAPTION_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
+    font = _load_font(66)
 
-    tokens = [w.text.upper() for w in words]
     space_w = draw.textbbox((0, 0), " ", font=font)[2]
     token_widths = [draw.textbbox((0, 0), tok, font=font)[2] for tok in tokens]
     total_w = sum(token_widths) + space_w * max(0, len(tokens) - 1)
@@ -133,7 +155,7 @@ def _render_caption_frame(
             cur_w += add_w
 
     line_h = 84
-    base_y = 1435 - ((len(lines) - 1) * line_h) // 2
+    base_y = 1435 - CAPTION_TOP - ((len(lines) - 1) * line_h) // 2
     for line_i, idxs in enumerate(lines):
         lw = sum(token_widths[i] for i in idxs) + space_w * max(0, len(idxs) - 1)
         x = (WIDTH - lw) // 2
@@ -150,7 +172,7 @@ def _render_caption_frame(
             )
             x += token_widths[i] + space_w
 
-    img.save(out_path, format="PNG")
+    return _png_bytes(img)
 
 
 def build_caption_concat_script(
@@ -188,8 +210,7 @@ def build_caption_concat_script(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     blank_path = work_dir / "blank.png"
-    Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0)).save(blank_path, format="PNG")
-    font = _load_font(66)
+    blank_path.write_bytes(_png_bytes(Image.new("RGBA", (WIDTH, CAPTION_HEIGHT), (0, 0, 0, 0))))
 
     entries: list[tuple[Path, float]] = []
     cursor = 0.0
@@ -199,6 +220,7 @@ def build_caption_concat_script(
         chunk = words[chunk_start : chunk_start + words_per_chunk]
         if not chunk:
             continue
+        tokens = tuple(w.text.upper() for w in chunk)
         if chunk[0].start > cursor + 0.04:
             entries.append((blank_path, round(chunk[0].start - cursor, 3)))
             cursor = chunk[0].start
@@ -209,7 +231,7 @@ def build_caption_concat_script(
             if dur <= 0.01:
                 continue
             frame_path = work_dir / f"cap_{frame_idx:04d}.png"
-            _render_caption_frame(chunk, active_i, frame_path, font)
+            frame_path.write_bytes(_caption_png(tokens, active_i))
             entries.append((frame_path, round(dur, 3)))
             cursor += dur
             frame_idx += 1

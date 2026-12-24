@@ -47,7 +47,7 @@ def _detect_with_ffmpeg(video_path: Path, threshold: float) -> list[float]:
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=False, capture_output=True, encoding="utf-8", errors="replace")
     cuts: list[float] = []
     for match in _PTS_TIME_RE.finditer(proc.stderr):
         ts = round(float(match.group("ts")), 3)

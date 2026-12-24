@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipping-engine"
-version = "0.1.0"
+version = "0.3.0"
 description = "Zero-budget local CLI pipeline for Vyro/Whop short-form video clipping."
 readme = "README.md"
 requires-python = ">=3.9"

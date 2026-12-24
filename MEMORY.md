@@ -29,13 +29,13 @@
 ## 4. Roles & Division of Labor
 - **Shikhar (Engineering / Automation — 6 hrs/wk):**
   - Maintain `clipping-engine` CLI (`yt-dlp` ingest, caption/Whisper transcription, scene detection, deterministic hook ranking, 9:16 vertical crop + burned-in bold subtitles + loudness normalization).
-  - Run weekly analytics audit on `data/metrics.csv` to refine hook scoring weights.
+  - Run `clipengine learn` weekly to turn `data/metrics.csv` into hook weights (`data/hook_weights.json`).
   - Zero manual video editing grind; zero cash outlay.
 - **Mád (Operations / Distribution — 6 hrs/wk):**
   - Create & verify Vyro.com + Whop Content Rewards + TikTok/IG/YouTube Shorts accounts.
   - Fill `data/campaigns.csv` daily with approved footage links, CPM rates, caps, and remaining pool status.
   - Pick top 3 AI-ranked clips per source video, polish the first 2–3 seconds in CapCut/DaVinci Free (add visual pattern interrupt, verify captions), upload natively to TikTok/Reels/Shorts, submit post URLs into Vyro/Whop tracking.
-  - Update `data/metrics.csv` every Sunday.
+  - Update `data/metrics.csv` every Sunday. Copy each clip's `reasons` tags into `hook_type`, separated by semicolons, so `learn` can use them.
 
 ## 5. Environment Telemetry (Verified 2026-12-18)
 - **OS:** macOS
@@ -44,6 +44,8 @@
 - **Hardware:** Mac **Apple M1 · 8 GB Unified Memory** (`arm64`) — `h264_videotoolbox`, `hevc_videotoolbox`, `prores_videotoolbox` confirmed available!
 - **Installed Core Tools:** `ffmpeg 9.0.2` (no `libass` — exports `.ass`/`.srt` sidecars cleanly for CapCut/DaVinci), `ffprobe`, `yt-dlp 2026.08.19`, `poetry`
 - **Optional Upgrades (M1-Optimized — Replace `faster-whisper`!):** `mlx-whisper` (Apple Metal GPU, **10–15× real-time**; `faster-whisper` falls back to CPU on Mac!), `whisper.cpp` (Metal fallback), `brew install ffmpeg-full` (native `libass` caption burn-in), `mediapipe` + `silero-vad` (active speaker + silence cuts), `ruff` (linter). Do **not** run 7B–8B Ollama models alongside rendering on 8 GB RAM — cap at `qwen2.5:3b` Q4 (~2 GB).
+- **Auto Speaker on the Mac:** install into the launcher's Python: `/usr/bin/python3 -m pip install mediapipe`. mediapipe 1.x no longer ships its face model, so the first use downloads it once (3.8 MB) to `~/.cache/clipping-engine/`.
+- **Second verified platform (2026-12-24):** Windows 11, AMD CPU, `ffmpeg 9.1`, Python 3.9.25 + 3.11.9, `libx264` software encoding.
 
 ## 6. Active Campaigns
 | Platform | Creator / Brand | CPM | Min Views | Clip Cap | Pool Remaining | Source URL / File | Status |
@@ -79,3 +81,16 @@
     - `watcher.py` (`clipengine watch` for `inbox/` drop-to-render + macOS notifications)
   - Verified **6/6 pytest passing**, `doctor` reports `h264_videotoolbox OK` + `Pillow burn-in OK`, Studio HTTP API OK, visual frame QA caught & fixed hook-banner bottom padding (`bbox[1]` offset).
   - **Next Action:** Double-click `Launch Clipping Studio.command`, paste first approved campaign URL (or drop MP4 in `inbox/`), pick top hooks, render & upload natively.
+- **2026-12-24 (Session 4 — v0.3 Speaker Framing, Campaign Briefs, Learning Loop & Guided Studio):**
+  - Shipped **`clipping-engine v0.3.0`**:
+    - `tracking.py` (new): `--layout auto_speaker`. Samples 5 fps, OpenCV proposes face regions, mediapipe confirms them and measures lip opening, weighted by loudness. Viterbi picks the speaker, EMA α = 0.15 smooths the pan, scene cuts reset it, and it becomes one FFmpeg crop expression. Falls back to OpenCV only, then to center crop.
+    - `hooks.py`: `astats` loudness spikes (`audio_spike`), learned weights, strict clip-length limits, optional Ollama re-rank of the top 12 (`keep_alive: 0` frees its RAM before rendering), and one `select_clips()` for `run`, `studio` and `watch`.
+    - `overlays.py` / `render.py`: captions drawn as a strip and cached, `--opening-punch`, `--progress-bar`, `--vignette`, and a quarter-size background blur.
+    - `compliance.py`, `sheets.py` (new), `data/campaigns.csv`: `--campaign` applies min/max length, hashtags and credit to ranking, audit and `publish_kit.json`, and warns when the pool is under 40%. New optional columns: `min_sec`, `max_sec`, `required_hashtags`, `credit_note`.
+    - `feedback.py` (new) + `clipengine learn`: weights stay within 0.5–1.5 and need at least 3 clips per tag.
+    - `studio.py`: guided 4-step flow with icons, campaign menu, ±3 s trim sliders, first-frame and banner preview, phone access behind a key, save buttons.
+    - `Launch Clipping Studio.bat` (new) for Windows.
+  - Defects confirmed in v0.2 and fixed: `--punch-zoom` never alternated (constant 6% zoom); BT.709 primaries/transfer tags were missing in the output with FFmpeg 9.1; pixels were flagged 10240:10239 instead of square; emoji in a video title crashed Windows; semicolon CSVs from German Excel loaded as empty campaigns and zero-view clips; a quote in a subtitle broke the Studio banner field and could run script; the Studio sent video without the byte ranges Safari asks for.
+  - **Verified on Windows (software encoding):** 73/73 tests on Python 3.9.25 without numpy/OpenCV/mediapipe and on 3.11.9 with them; `doctor` exit 0; command-line and Studio renders with frame inspection. On public-domain NASA podcast footage (3 people, 9 camera cuts), lip movement picked the person talking in 100% of 2 s windows in 7 of 8 stretches and 71% in the other; center crop showed a listener in the same shots. Same 12 s blur clip: 11.0 s → 4.1 s. Captions for 120 words: 1.82 s → 0.35 s, pixel-identical. Face tracking costs 22–43 ms per sampled frame.
+  - **Not verified yet:** `h264_videotoolbox` with the new filter graph and any M1 timing; Safari and a physical iPhone or Android over Wi-Fi; Ollama with the real model (tested against a stand-in server); the loudness-spike threshold on real campaign audio; a speaker change inside one continuous real shot (tested with synthetic faces).
+  - **Next Action:** On the Mac, run `/usr/bin/python3 -m pytest -v`, `doctor`, and one `--layout auto_speaker` render, then open the Studio from a phone. `learn` has nothing to work with until posted clips are logged, so the Day 7 gate (≥ 10 clips) matters more than further engineering.

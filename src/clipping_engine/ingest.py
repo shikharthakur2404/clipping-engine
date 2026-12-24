@@ -73,7 +73,7 @@ def ingest_source(source: str, work_dir: Path, language: str = "en") -> IngestRe
         "after_move:filepath",
         source,
     ]
-    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="replace")
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError("yt-dlp completed without reporting an output file path.")
@@ -116,7 +116,7 @@ def probe_video(video_path: Path) -> VideoMetadata:
         "-show_streams",
         str(video_path),
     ]
-    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="replace")
     payload = json.loads(proc.stdout)
     streams = payload.get("streams", [])
     video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
