@@ -15,8 +15,15 @@ CATEGORIES = {
     "budget": "Budgets and status",
     "clip": "Finished clips",
     "deadline": "Deadlines",
+    "result": "Results to add",
 }
-_TAGS = {"campaign": "moneybag", "budget": "warning", "clip": "clapper", "deadline": "alarm_clock"}
+_TAGS = {
+    "campaign": "moneybag",
+    "budget": "warning",
+    "clip": "clapper",
+    "deadline": "alarm_clock",
+    "result": "bar_chart",
+}
 NTFY_URL = "https://ntfy.sh"
 _KEEP = 100
 
@@ -48,12 +55,15 @@ class Notifier:
         text = json.dumps(self.data, indent=1, ensure_ascii=False)
         self.path.write_text(text, encoding="utf-8")
 
-    def add(self, category: str, title: str, body: str, url: str = "") -> None:
-        """Record a notification and push it to the phone, unless its category is switched off."""
-        if category not in self.data["muted"]:
-            self._deliver(category, title, body, url)
+    def add(self, category: str, title: str, body: str, url: str = "", push: str = "") -> None:
+        """Record a notification and push it to the phone, unless its category is switched off.
 
-    def _deliver(self, category: str, title: str, body: str, url: str = "") -> None:
+        ``push`` replaces the body on its way through ntfy.sh, for details that should stay here.
+        """
+        if category not in self.data["muted"]:
+            self._deliver(category, title, body, url, push)
+
+    def _deliver(self, category: str, title: str, body: str, url: str = "", push: str = "") -> None:
         with self.lock:
             item = {
                 "id": self.data["next_id"],
@@ -69,7 +79,7 @@ class Notifier:
             self._save()
             topic = self.secret_topic or self.data["topic"]
         if topic:
-            self._push(topic, item)
+            self._push(topic, {**item, "body": push or body})
 
     def _push(self, topic: str, item: dict[str, Any]) -> None:
         message = {
@@ -91,6 +101,12 @@ class Notifier:
         """Schedule a notification for later. It survives a restart of the Studio."""
         with self.lock:
             self.data["due"].append([at, category, title, body, url])
+            self._save()
+
+    def forget(self, titles: set[str]) -> None:
+        """Drop reminders that are no longer needed."""
+        with self.lock:
+            self.data["due"] = [r for r in self.data["due"] if r[2] not in titles]
             self._save()
 
     def send_due(self, now: float) -> None:

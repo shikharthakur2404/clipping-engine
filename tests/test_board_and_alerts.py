@@ -18,7 +18,7 @@ from clipping_engine import cli, notify
 from clipping_engine.board import REFRESH_SEC, Board, parse_board, parse_status
 from clipping_engine.compliance import load_campaigns
 from clipping_engine.notify import Notifier
-from clipping_engine.sheets import add_row
+from clipping_engine.sheets import save_row
 
 
 def _id(n: int) -> str:
@@ -134,8 +134,10 @@ def test_only_new_and_worthwhile_campaigns_raise_an_alert(
         _views(6, "Good One")
         + _views(7, "Low Pay", rate="$0.50")
         + _views(8, "Used Up", spent="$4.5K")
+        + _views(9, "Lucky Casino Clips", rate="$9")
     )
     board.refresh()
+    assert [o["name"] for o in board.state["offers"] if o["gambling"]] == ["Lucky Casino Clips"]
     assert _titles(board) == ["New: Good One"]
     assert (
         "$2 per 1,000 views, $3,400 left on TikTok, Instagram"
@@ -235,7 +237,7 @@ def test_new_rows_fit_the_file_they_are_added_to(tmp_path: Path) -> None:
     values = {"creator_or_brand": 'Müller; "Clips", live', "status": "active", "campaign_url": "u"}
     german = tmp_path / "german.csv"
     german.write_bytes("platform;creator_or_brand;status\r\nVyro;Mád;active".encode("cp1252"))
-    add_row(german, values)
+    save_row(german, values)
     assert german.read_bytes().startswith(
         "platform;creator_or_brand;status\r\nVyro;Mád;active\r\n".encode("cp1252")
     )
@@ -243,13 +245,26 @@ def test_new_rows_fit_the_file_they_are_added_to(tmp_path: Path) -> None:
 
     excel = tmp_path / "excel.csv"
     excel.write_text("creator_or_brand,status\nA,active\n", encoding="utf-8-sig")
-    add_row(excel, values)
+    save_row(excel, values)
     assert excel.read_bytes().count(b"\xef\xbb\xbf") == 1
     assert len(load_campaigns(excel)) == 2
 
     fresh = tmp_path / "data" / "campaigns.csv"
-    add_row(fresh, values)
+    save_row(fresh, values)
     assert load_campaigns(fresh)[0].name == 'Müller; "Clips", live'
+
+
+def test_a_campaign_name_cannot_become_a_formula_in_german_excel(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Site(monkeypatch, _views(1, "Acme;=1+1;  Clips"))
+    board = _make(root)
+    board.refresh()
+    name = board.use(_id(1))
+    raw = (root / "data" / "campaigns.csv").read_text(encoding="utf-8")
+    assert ";=" not in raw and "=1+1" in raw
+    assert name in [c.name for c in board.campaigns()]  # the Studio finds it under this name
+    assert board.use(_id(1)) == name and raw.count("\n") == 2  # still one row
 
 
 def test_categories_can_be_switched_off_and_reminders_survive_a_restart(tmp_path: Path) -> None:

@@ -13,7 +13,7 @@
 | :--- | :--- | :--- |
 | Persistent session memory | `Projects/clipping-engine/MEMORY.md` | Active — CPM math, Day 7/14/30 gates, telemetry |
 | Project README & schema | `Projects/clipping-engine/README.md`, `pyproject.toml` | Active — CLI entrypoint `clipengine` |
-| Campaign & payout trackers | `data/campaigns.csv`, `data/metrics.csv` | Seeded with template rows |
+| Campaign & payout trackers | `data/campaigns.csv`, `data/metrics.csv` | Private since v0.5. Templates: `data/*.example.csv` |
 | Source ingest (`yt-dlp` + `ffprobe`) | `src/clipping_engine/ingest.py` | Verified — pulls local MP4 or approved URL + `.vtt`/`.srt` |
 | Transcript adapter | `src/clipping_engine/transcribe.py` | Verified — zero-dep WebVTT/SRT rolling-dedup + optional `faster-whisper` hook |
 | Scene detection | `src/clipping_engine/scenes.py` | Verified — native `ffmpeg` scene filter + optional `PySceneDetect` hook |
@@ -203,3 +203,15 @@ If we ever build a local browser preview/trim UI for Mád (no Python install nee
 ### Free hosting
 - [GitHub Student Developer Pack](https://education.github.com/pack), checked today: $100 Azure credit without a credit card, Heroku $13 a month for 24 months, GitHub Pro, free domains. DigitalOcean's credit was not on the list.
 - Rendering stays on our own computer, which is free and faster than what those credits buy. Only the campaign watcher runs in the cloud, on GitHub Actions, which is free for public repositories.
+
+### What may be automated (checked 24 December 2026 on the official pages)
+| Task | Allowed? | Source |
+| :--- | :--- | :--- |
+| Upload to YouTube | Yes. Since November 2, 2026 an unaudited API project can publish public videos. Up to 100 uploads a day by default, free. | [Revision history](https://developers.google.com/youtube/v3/revision_history), [quota](https://developers.google.com/youtube/v3/determine_quota_cost) |
+| Upload to Instagram | Yes, for your own professional account through a Meta developer app. One Meta page says up to 100 posts a day, another says 50. | [Content publishing](https://developers.facebook.com/documentation/instagram-platform/content-publishing) |
+| Upload to TikTok | Not usable yet. Until TikTok audits the app, posts stay private and the account has to be private too. | [Content sharing guidelines](https://developers.tiktok.com/doc/content-sharing-guidelines) |
+| Notice a client's new YouTube video | Yes, YouTube offers a feed per channel. | [Push notifications](https://developers.google.com/youtube/v3/guides/push_notifications) |
+| Anything on Vyro | No. Its clipper rules ban bots and automation. | [Content requirements](https://vyro.com/content-requirements) |
+| Advertising emails to possible clients | Not in Germany. Companies also have to agree first, provably. | [IHK München](https://www.ihk-muenchen.de/ratgeber/recht/werbung-fairer-wettbewerb/marketing-per-email-telefon-brief-etc/) |
+
+**Ad label:** Bavaria's media authority wants "Werbung" or "Anzeige" directly at the start of the text. English words such as "Ad" are not enough on German channels, and neither is a hashtag at the end ([BLM magazine 05, pages 3 and 4](https://www.blm.de/files/pdf2/251016_blm_obacht_ausgabe05-v251017.pdf)).

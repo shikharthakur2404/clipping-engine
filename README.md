@@ -10,13 +10,27 @@ Zero-budget local pipeline for turning approved long-form campaign videos (Vyro 
 | **Windows** | Double-click `Launch Clipping Studio.bat`. It checks your tools first and names anything missing. |
 | **iPhone / Android** | Start the Studio on your computer, press **Use on your phone**, and open that link on the phone (same Wi-Fi). The computer renders; the phone picks, trims, previews and saves. |
 
-The Studio walks through five steps: Campaign, Video, Hooks, Render, Post. The step to do now is lit up, with a line that says what to press next. **Settings** holds colors (with a warm, dim Night look), alerts, clip style and a system check.
+The Studio walks through five steps: Campaign, Video, Hooks, Render, Post. The step to do now is lit up, with a line that says what to press next. **Settings** holds colors (with a warm, dim Night look), alerts, automatic clips, clients, clip style and a system check.
 
-Phones can only connect after you press that button, and only with the key in the link. They can use links and `inbox/` files, not other files on your computer.
+## The Helper
+At the top of the Studio, the helper lists what to do next, each with a button. You can also type to it, and typos are fine:
+
+| Say | It does |
+| :--- | :--- |
+| `make 3 clips from talk.mp4`, or paste a video link | Finds the best moments and renders them in your saved style. Your phone can lock, and an alert tells you when they are ready. |
+| `best campaign for TikTok over $1.50` | Shows the three with the most money left per clipper. It never suggests gambling. |
+| `how much did I earn` | Adds up your real results |
+| `where do I post`, `how do I get paid`, `do I need #ad`, `can I clip MrBeast` | Explains it in a few sentences |
+
+It runs on your computer without any AI. If [Ollama](https://ollama.com) with `qwen2.5:3b` is running, that model may pick the topic of a question the helper does not recognize. It never writes the answer or starts work.
+
+**Automatic clips:** switch on *Make clips from every new video in the inbox folder* in Settings. Nothing is ever posted for you.
 
 ## Paid Campaigns and Alerts
 
 The **Campaign** step lists open paid campaigns from Content Rewards and updates itself every half hour. Offline, it keeps the last list and refreshes within about a minute of being back online. **Use it** adds a campaign to `data/campaigns.csv`, and its live budget is followed from then on. In a terminal: `clipengine campaigns`.
+
+Campaigns whose name points to gambling carry a warning and never raise an alert, because advertising gambling can be illegal, for example in Germany.
 
 Vyro is not read automatically, because its clipper rules ban automation and threaten a permanent ban. Use Vyro's own email or Discord alerts instead.
 
@@ -26,6 +40,7 @@ Vyro is not read automatically, because its clipper rules ban automation and thr
 | Budgets and status | One of yours drops below 40% of its budget, or stops |
 | Finished clips | A render is done or failed |
 | Deadlines | 10 minutes before Content Rewards' 30-minute limit, after you press **I posted it** |
+| Results to add | 3 days after a post, to enter its views and payout |
 
 **On your phone:** turn on *Also send alerts to my phone* in Settings and follow the note there. It uses the free [ntfy](https://ntfy.sh) app. Alerts then travel through ntfy.sh, a public service, so keep the name it shows to yourself.
 
@@ -35,6 +50,30 @@ Vyro is not read automatically, because its clipper rules ban automation and thr
 3. Enable workflows on the Actions tab and run **Campaign alerts** once, with the test box ticked to see an alert arrive. The first run only learns which campaigns are already there.
 
 Then switch off *New campaigns* in the Studio, or you get each one twice. GitHub pauses schedules in repositories without activity for 60 days.
+
+## Clients
+Save a client once under **Settings, Clients**: logo, colors, font and what they never want clipped. Pick the client in the Render step, or use `--client "Name"` in a terminal. The logo sits below the hook banner or above the captions, because TikTok and Instagram cover the top edge with their own buttons.
+
+**Make a review page to send to a client** in the Post step packs the clips into one zip. The client unzips it on a computer, opens `index.html`, approves or comments, and copies the answer back to you. It needs no account and no internet.
+
+## Before You Post, and After
+In the Post step, choose where the clip goes. The Studio then checks what usually gets a clip rejected:
+- the ad label at the very start of the text. For posts in German, set it to `Anzeige #ad` in Settings, because [German media authorities do not accept `#ad` alone](https://www.blm.de/files/pdf2/251016_blm_obacht_ausgabe05-v251017.pdf)
+- the campaign's hashtags and handles, and whether it pays on that app
+- whether you already posted the same moment there, or used it for another campaign
+
+It cannot read rules that are only visible after joining, so read the campaign page too.
+
+Press **I posted it** and the clip appears under **Results**. Enter its views and payout there after a few days. That fills `data/metrics.csv` and updates the hook weights by itself.
+
+## Security and Privacy
+- The Studio only answers this computer. Phones can connect after you press **Use on your phone**, and only with the key in that link, which is too long to guess. **Turn off phone access** ends it for every phone.
+- Phones can use links and `inbox/` files, not other files on your computer.
+- The phone connection is not encrypted, so use it only on a Wi-Fi you trust.
+- Other websites cannot use or embed the Studio, and the page may only run its own script.
+- Finished clips carry no data from the source file, such as the place a phone video was filmed.
+- `data/campaigns.csv`, `data/metrics.csv`, `clients/`, `work/` and `output/` are ignored by Git, so earnings, client files and the alert name never reach GitHub.
+- The Studio downloads the campaign list and the videos you ask for. Only alerts are sent out, through ntfy.sh and only if you switch that on. They name campaigns, video files and clip titles.
 
 ## Core Stack (€0)
 - **Required:** `ffmpeg`, `ffprobe`, `yt-dlp`, and Python 3.9+ with Pillow (`pip install pillow`). Mac: `brew install ffmpeg yt-dlp`. Windows: `winget install Gyan.FFmpeg yt-dlp.yt-dlp`.
@@ -67,6 +106,7 @@ PYTHONPATH=src python3.11 -m clipping_engine.cli status
 
 | Option for `run` | Effect |
 | :--- | :--- |
+| `--client "Name"` | Uses a saved client's logo, colors and font. |
 | `--layout auto_speaker` | Pans to whoever is talking and jumps with camera cuts. Reports when it had to center-crop. |
 | `--opening-punch` | Pushes in to 1.08x over the first 1.5 s, then cuts back. |
 | `--punch-zoom` | Alternates a 6% zoom every 3 s (`crop` and `auto_speaker`). |
@@ -79,7 +119,7 @@ Outputs are written to `output/<slug>/`:
 - `publish_kit.json` (timestamps, hook scores, campaign brief, ready-to-paste post text, compliance checks)
 
 ## Campaigns and Learning
-**`data/campaigns.csv`** drives `--campaign` and the Studio menu. Rows whose `status` is `template`, `closed` or empty are ignored. These optional columns hold the brief:
+**`data/campaigns.csv`** drives `--campaign` and the Studio menu. **Use it** creates the file, or copy `data/campaigns.example.csv`. Rows whose `status` is `template`, `closed` or empty are ignored. These optional columns hold the brief:
 
 | Column | Example | Used for |
 | :--- | :--- | :--- |
@@ -89,7 +129,7 @@ Outputs are written to `output/<slug>/`:
 | `campaign_url` | Content Rewards link | Live budget and status |
 | `pool_remaining_pct` | `35` | Warns below 40 |
 
-**`data/metrics.csv`** feeds `learn`. Put the clip's `reasons` tags from `publish_kit.json` into `hook_type`, separated by semicolons. `learn` compares views and payout per tag and saves multipliers between 0.5 and 1.5 to `data/hook_weights.json`, which `run`, `studio` and `watch` then use. A tag needs at least 3 posted clips before its weight moves.
+**`data/metrics.csv`** feeds `learn`. The **Results** page fills it in. To add rows by hand, start from `data/metrics.example.csv` and put the clip's `reasons` tags from `publish_kit.json` into `hook_type`, separated by semicolons. `learn` compares views and payout per tag and saves multipliers between 0.5 and 1.5 to `data/hook_weights.json`, which `run`, `studio` and `watch` then use. A tag needs at least 3 posted clips before its weight moves.
 
 Both files also load when German Excel saves them with semicolons and decimal commas.
 

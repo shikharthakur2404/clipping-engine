@@ -17,7 +17,7 @@ from typing import Any, Optional
 from clipping_engine import __version__
 from clipping_engine.compliance import MIN_POOL_PCT, Campaign, load_campaigns
 from clipping_engine.notify import Notifier
-from clipping_engine.sheets import add_row
+from clipping_engine.sheets import save_row
 
 # robots.txt allows these pages and the site's terms do not forbid automated reading. The first
 # page has the newest campaigns, the second the most active ones.
@@ -35,6 +35,11 @@ _CARD = re.compile(
 )
 _LABEL = re.compile(r'(?:aria-label|alt)="([^"]+)"')
 _STATUS = re.compile(r'\$([\d,.]+) of \$([\d,.]+) budget left\. Status: ([^.<>"\\]+)')
+# A hint from the name alone, because the details are only visible after joining. Advertising
+# gambling can be illegal, for example in Germany.
+_GAMBLING = re.compile(
+    r"\b(casino|bets?|betting|slots?|poker|gambling|lottery|lotto|rips|stake|roobet|rainbet|gamdom)\b", re.I
+)
 _DIRECTION_MARKS = dict.fromkeys(range(0x2066, 0x206A))
 
 
@@ -61,9 +66,14 @@ class Offer:
             return None
         return round(100 * self.left_usd / self.budget_usd, 1)
 
+    @property
+    def gambling(self) -> bool:
+        return bool(_GAMBLING.search(f"{self.name} {self.brand}"))
+
     def to_dict(self) -> dict[str, Any]:
         room = None if self.left_usd is None else round(self.left_usd / (self.clippers + 1), 2)
-        return {**asdict(self), "left_pct": self.left_pct, "left_per_clipper": room}
+        extra = {"left_pct": self.left_pct, "left_per_clipper": room, "gambling": self.gambling}
+        return {**asdict(self), **extra}
 
 
 def _amount(text: str) -> Optional[float]:
@@ -217,6 +227,7 @@ class Board:
             for o in offers
             if (o.rate_usd is None or o.rate_usd >= floor)
             and (o.left_pct is None or o.left_pct >= MIN_POOL_PCT)
+            and not o.gambling
         ]
         if len(good) > 3:
             names = ", ".join(o.name for o in good[:3])
@@ -278,7 +289,7 @@ class Board:
         # By name too, because an older campaigns.csv may have no column for the link.
         mine = next((c for c in self.campaigns() if offer["url"] == c.url or c.name == name), None)
         if mine is None:
-            add_row(
+            save_row(
                 self.campaigns_csv,
                 {
                     "platform": "Content Rewards",
@@ -292,4 +303,6 @@ class Board:
                     "status": "active",
                 },
             )
+            # The sheet may have changed an unsafe name, so return it the way it reads there.
+            mine = next((c for c in self.campaigns() if offer["url"] == c.url), None)
         return mine.name if mine else name

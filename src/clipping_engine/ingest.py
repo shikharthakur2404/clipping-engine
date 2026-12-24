@@ -53,7 +53,8 @@ def ingest_source(source: str, work_dir: Path, language: str = "en") -> IngestRe
     if shutil.which("yt-dlp") is None:
         raise RuntimeError("yt-dlp is required for URL ingestion but was not found on PATH.")
 
-    template = str(work_dir / "%(id)s.%(ext)s")
+    # A folder of its own, so a download can never take the place of the Studio's own files.
+    template = str(work_dir / "downloads" / "%(id)s.%(ext)s")
     cmd = [
         "yt-dlp",
         "--no-playlist",
@@ -101,6 +102,10 @@ def _find_sidecar_subtitle(video_path: Path) -> Optional[Path]:
     return None
 
 
+# Real video files only. Playlists can point to other files and websites, whatever their name says.
+_CONTAINERS = {"mov", "matroska", "webm", "avi", "mpegts", "mpeg", "flv", "asf", "ogg", "mxf"}
+
+
 def probe_video(video_path: Path) -> VideoMetadata:
     """Inspect duration, dimensions, fps, and audio stream presence with ffprobe."""
     if shutil.which("ffprobe") is None:
@@ -118,6 +123,8 @@ def probe_video(video_path: Path) -> VideoMetadata:
     ]
     proc = subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="replace")
     payload = json.loads(proc.stdout)
+    if not _CONTAINERS.intersection(payload.get("format", {}).get("format_name", "").split(",")):
+        raise RuntimeError(f"{video_path.name} is not a video file this tool can use.")
     streams = payload.get("streams", [])
     video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     if video_stream is None:

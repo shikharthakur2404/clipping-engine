@@ -12,6 +12,10 @@ from typing import Any, Optional
 from clipping_engine.sheets import parse_number, read_rows
 
 _INACTIVE_STATUSES = {"", "template", "closed"}
+# Bavaria's media authority wants the label at the very start of the text and, for German channels,
+# in German: https://www.blm.de/files/pdf2/251016_blm_obacht_ausgabe05-v251017.pdf (page 3).
+GERMAN_AD_LABEL = re.compile(r"[^\w#]*#?(anzeige|werbung)\b", re.I)
+AD_LABEL = re.compile(r"[^\w#]*(#?(anzeige|werbung)|#(ad|sponsored|paidpartnership))\b", re.I)
 MIN_POOL_PCT = 40.0
 
 
@@ -116,11 +120,12 @@ def clip_limits(campaign: Optional[Campaign]) -> tuple[float, float]:
     return low, high
 
 
-def post_caption(title: str, campaign: Campaign) -> str:
-    """Return ready-to-paste post text with the brief's credit line and hashtags."""
-    return "\n".join(
-        part for part in (title, campaign.credit_note, " ".join(campaign.required_hashtags)) if part
-    )
+def post_caption(title: str, campaign: Campaign, label: str = "#ad") -> str:
+    """Return ready-to-paste post text: the ad label first, then title, credit line and hashtags."""
+    used = label.lower().split()
+    tags = " ".join(tag for tag in campaign.required_hashtags if tag.lower() not in used)
+    parts = (f"{label} {title}".strip(), campaign.credit_note, tags)
+    return "\n".join(part for part in parts if part)
 
 
 @dataclass(frozen=True)

@@ -29,13 +29,13 @@
 ## 4. Roles & Division of Labor
 - **Shikhar (Engineering / Automation — 6 hrs/wk):**
   - Maintain `clipping-engine` CLI (`yt-dlp` ingest, caption/Whisper transcription, scene detection, deterministic hook ranking, 9:16 vertical crop + burned-in bold subtitles + loudness normalization).
-  - Run `clipengine learn` weekly to turn `data/metrics.csv` into hook weights (`data/hook_weights.json`).
+  - Hook weights (`data/hook_weights.json`) update by themselves when results are saved in the Studio. Run `clipengine learn` only after editing `data/metrics.csv` by hand.
   - Zero manual video editing grind; zero cash outlay.
 - **Mád (Operations / Distribution — 6 hrs/wk):**
   - Create & verify Vyro.com + Whop Content Rewards + TikTok/IG/YouTube Shorts accounts.
   - Fill `data/campaigns.csv` daily with approved footage links, CPM rates, caps, and remaining pool status.
   - Pick top 3 AI-ranked clips per source video, polish the first 2–3 seconds in CapCut/DaVinci Free (add visual pattern interrupt, verify captions), upload natively to TikTok/Reels/Shorts, submit post URLs into Vyro/Whop tracking.
-  - Update `data/metrics.csv` every Sunday. Copy each clip's `reasons` tags into `hook_type`, separated by semicolons, so `learn` can use them.
+  - Press **I posted it** in the Studio right after posting, and every Sunday enter views and payout on the **Results** page. That writes `data/metrics.csv`.
 
 ## 5. Environment Telemetry (Verified 2026-12-18)
 - **OS:** macOS
@@ -102,3 +102,16 @@
     - `.github/workflows/campaign-alerts.yml` (new): free cloud watcher. Off until the `NTFY_TOPIC` secret exists and the file is on the default branch.
   - **Decision: never read Vyro automatically.** Its clipper rules ban automation and threaten a permanent ban, which would cost the account that earns.
   - Market check in `CLIPPING_DEEP_RESEARCH.md` section 7. Key point: a typical approved campaign clip earns about $7 after fees, while a client pays roughly $25 to $50 per clip.
+- **2026-12-24 (Session 6 — v0.5 Helper, Clients, Results & Security):**
+  - Shipped **`clipping-engine v0.5.0`** on branch `feat/campaign-board`:
+    - `helper.py` (new): lists what to do next, answers typed questions from our own data (typos are repaired) and makes clips on request. Fixed rules, no AI needed. Ollama may only pick the topic of a question no rule matches.
+    - Automatic clips: a switch in Settings makes clips from every new inbox video and sends an alert. One video at a time, because two would not fit in 8 GB.
+    - `brand.py`, `review.py` (new): client looks (logo, colors, font, `--client`) and a review zip for clients. Logos sit at y=420 or y=1230, because apps cover the top edge.
+    - `ledger.py` (new): the check before posting, "I posted it" with undo, and the Results page that writes `data/metrics.csv` and updates hook weights.
+  - **Decision: `data/campaigns.csv` and `data/metrics.csv` are no longer in Git.** The repository is public and they now hold real earnings. Templates are `data/*.example.csv`. **After pulling this version, check that your own two files are still there. If Git refuses the pull because you changed them, copy them somewhere safe first.**
+  - Security: an independent review found three holes, all confirmed by attack tests and closed: the helper could open videos outside the inbox, the phone key was guessable because one request could carry 300,000 guesses, and on Windows a website could make the Studio contact another computer. Also new: strict page rules (CSP by script hash), a switch that ends phone access, clips without source metadata, no playlists disguised as videos, and the cloud job pinned to exact commits.
+  - **Rule for new Studio routes:** a path from a request goes through `may_open()` or `is_allowed_video()` before anything touches the disk.
+  - Cloud alerts are on for the fork `sidd-24/clipping-engine`: a real run on GitHub succeeded and its test alert reached ntfy.sh.
+  - Campaigns that look like gambling (casino, slots, "rips") get a warning, no alert, and are never suggested.
+  - Fixed: opening Settings directly showed no alert choices, and changing one then reset the others.
+  - What platforms allow to be automated: `CLIPPING_DEEP_RESEARCH.md` section 7. New since November 2: free, public YouTube uploads through one's own API project.

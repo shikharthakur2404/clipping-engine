@@ -12,6 +12,7 @@ from typing import Optional
 
 from clipping_engine import __version__
 from clipping_engine.board import Board
+from clipping_engine.brand import PLAIN, load_brands
 from clipping_engine.compliance import (
     audit_rendered_clip,
     clip_limits,
@@ -25,7 +26,7 @@ from clipping_engine.feedback import (
     save_hook_weights,
 )
 from clipping_engine.hooks import HOOK_TAGS, OLLAMA_MODEL, has_ollama_model, select_clips
-from clipping_engine.ingest import ingest_source, probe_video
+from clipping_engine.ingest import ingest_source, probe_video, slugify
 from clipping_engine.notify import Notifier
 from clipping_engine.overlays import has_pillow
 from clipping_engine.render import (
@@ -111,6 +112,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Campaign: {campaign.name}")
         for warning in campaign.warnings:
             print(f"  Warning: {warning}")
+    brand = PLAIN
+    if args.client is not None:
+        brands = load_brands(root)
+        if slugify(args.client) not in brands:
+            known = ", ".join(b.name for b in brands.values()) or "none yet"
+            print(f"No client '{args.client}'. Saved in the Studio: {known}", file=sys.stderr)
+            return 2
+        brand = brands[slugify(args.client)]
     min_sec, max_sec = clip_limits(campaign)
     min_sec = args.min_sec if args.min_sec is not None else min_sec
     max_sec = args.max_sec if args.max_sec is not None else max_sec
@@ -176,6 +185,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             vignette=args.vignette,
             scene_cuts=cuts,
             min_duration=(campaign.min_sec or 0.0) if campaign else 0.0,
+            brand=brand,
         )
         if clip.layout != args.layout:
             print(f"  Clip #{cand.rank}: no face to follow, so it uses the center crop.")
@@ -198,6 +208,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "scene_cuts_detected": len(cuts),
         "transcript_segments": len(segments),
         "layout": args.layout,
+        "client": brand.slug if args.client is not None else "",
         "campaign": campaign.to_dict() if campaign else None,
         "candidates": [c.to_dict() for c in candidates],
         "rendered_clips": rendered,
@@ -330,6 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--top-n", type=int, default=5, help="Number of vertical clips to extract.")
     p_run.add_argument("--only-ranks", help="Comma-separated candidate ranks to render (e.g. 1,3,5).")
     p_run.add_argument("--campaign", help="Apply an active campaign from data/campaigns.csv (part of its name).")
+    p_run.add_argument("--client", help="Use a client's logo, colors and font, saved in the Studio.")
     p_run.add_argument("--min-sec", type=float, help="Minimum clip length (default: campaign brief, else 20).")
     p_run.add_argument("--max-sec", type=float, help="Maximum clip length (default: campaign brief, else 58).")
     p_run.add_argument(

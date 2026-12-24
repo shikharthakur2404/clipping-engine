@@ -8,4 +8,8 @@ inbox/
 input/
 work/
 output/
+clients/
+# Your campaigns, earnings and learned weights stay private. Only the examples are shared.
+data/*
+!data/*.example.csv
 .DS_Store

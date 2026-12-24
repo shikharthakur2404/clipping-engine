@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from clipping_engine import overlays, render, tracking
+from clipping_engine.brand import CORNERS, logo_spot, save_brand
 from clipping_engine.ingest import probe_video
 from clipping_engine.models import ClipCandidate, TranscriptSegment, WordTiming
 from clipping_engine.scenes import detect_scene_cuts
@@ -146,6 +148,59 @@ def test_output_has_square_pixels_and_all_bt709_tags(tmp_path: Path, layout: str
         [*cmd, "-of", "csv=p=0", clip.video_path], capture_output=True, encoding="utf-8"
     )
     assert out.stdout.strip() == "1080,1920,1:1,yuv420p,bt709,bt709,bt709"
+
+
+@needs_ffmpeg
+@needs_pillow
+@pytest.mark.parametrize("corner", list(CORNERS))
+def test_client_look_is_burned_into_the_whole_clip(tmp_path: Path, corner: str) -> None:
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (330, 104), "#ff00ff").save(out, format="PNG")
+    logo = "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+    look = {"name": "Nord", "corner": corner, "box": "#00a000", "logo_file": logo}
+    brand = save_brand(tmp_path, look)
+    gray = _make(tmp_path / "gray.mp4", "color=c=0x404040:s=320x180:r=10", 5)
+    clip = _render(gray, 5, tmp_path / "out", hook_banner_text="Hi", brand=brand)
+
+    x, y = logo_spot(brand)
+    for t in (0.5, 4.5):
+        red, green, blue = _row(clip.video_path, t, y + 50)[x + 165]
+        assert red > 200 and green < 60 and blue > 200
+    red, green, blue = _row(clip.video_path, 0.5, 175)[540]  # the banner, above its text
+    assert green > 120 and red < 60 and blue < 60
+
+
+@needs_ffmpeg
+def test_clips_do_not_reveal_where_a_phone_video_was_filmed(tmp_path: Path) -> None:
+    place = ["-metadata", "location=+49.5982+011.0037/", "-metadata", "title=Private title"]
+    source = _make(tmp_path / "phone.mp4", "color=c=navy:s=320x180:r=10", 4, "sine=f=300", *place)
+
+    def tags(path) -> str:
+        cmd = ["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", str(path)]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+
+    assert "49.5982" in tags(source) and "Private title" in tags(source)
+    clean = tags(_render(source, 4, tmp_path / "out").video_path)
+    assert "49.5982" not in clean and "Private title" not in clean
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(
+    "playlist",
+    [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nreal.ts\n#EXT-X-ENDLIST\n",
+        "ffconcat version 1.0\nfile real.ts\n",  # FFmpeg itself opens this one, whatever its name is
+    ],
+)
+def test_a_playlist_dressed_up_as_a_video_is_refused(tmp_path: Path, playlist: str) -> None:
+    _make(tmp_path / "real.ts", "color=c=navy:s=320x180:r=10", 3)
+    fake = tmp_path / "campaign.mp4"
+    fake.write_text(playlist, encoding="utf-8")
+    with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+        probe_video(fake)
+    assert probe_video(tmp_path / "real.ts").duration == pytest.approx(3, abs=0.3)
 
 
 def test_videotoolbox_settings_are_preserved(monkeypatch: pytest.MonkeyPatch) -> None:

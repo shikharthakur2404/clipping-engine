@@ -7,11 +7,13 @@ and referencing them through a timed FFmpeg concat demuxer stream.
 from __future__ import annotations
 
 import io
+import tempfile
 import textwrap
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
+from clipping_engine.brand import PLAIN, Brand, font_path, logo_spot
 from clipping_engine.models import TranscriptSegment, WordTiming
 
 FONT_CANDIDATES: tuple[str, ...] = (
@@ -41,10 +43,10 @@ def has_pillow() -> bool:
 
 
 @lru_cache
-def _load_font(size: int):
+def _load_font(size: int, preferred: str = ""):
     from PIL import ImageFont  # type: ignore[import-not-found]
 
-    for candidate in FONT_CANDIDATES:
+    for candidate in (preferred, *FONT_CANDIDATES) if preferred else FONT_CANDIDATES:
         path = Path(candidate)
         if path.is_file():
             try:
@@ -54,12 +56,19 @@ def _load_font(size: int):
     return ImageFont.load_default()
 
 
-def render_hook_banner_png(hook_text: str, out_path: Path) -> Optional[Path]:
+def _fitting_font(texts: Sequence[str], size: int, max_width: int, font_file: str):
+    """Load the font at ``size``, or smaller when the widest text would not fit."""
+    font = _load_font(size, font_file)
+    widest = max(font.getbbox(text)[2] for text in texts)
+    return font if widest <= max_width else _load_font(int(size * max_width / widest), font_file)
+
+
+def render_hook_banner_png(hook_text: str, out_path: Path, brand: Brand = PLAIN) -> Optional[Path]:
     """Render a high-contrast 1080x1920 transparent PNG with a top hook pill."""
     clean = " ".join(hook_text.strip().split())
     if not clean or not has_pillow():
         return None
-    from PIL import Image, ImageDraw  # type: ignore[import-not-found]
+    from PIL import Image, ImageColor, ImageDraw  # type: ignore[import-not-found]
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
@@ -69,7 +78,8 @@ def render_hook_banner_png(hook_text: str, out_path: Path) -> Optional[Path]:
     if not wrapped:
         return None
 
-    font = _load_font(54)
+    pad_x, pad_y, gap = 46, 32, 16
+    font = _fitting_font(wrapped, 54, WIDTH - 80 - pad_x * 2, font_path(brand))
     line_heights: list[int] = []
     line_widths: list[int] = []
     line_top_offsets: list[int] = []
@@ -79,7 +89,6 @@ def render_hook_banner_png(hook_text: str, out_path: Path) -> Optional[Path]:
         line_heights.append(bbox[3] - bbox[1])
         line_top_offsets.append(bbox[1])
 
-    pad_x, pad_y, gap = 46, 32, 16
     box_w = min(WIDTH - 80, max(line_widths) + pad_x * 2)
     box_h = sum(line_heights) + gap * (len(wrapped) - 1) + pad_y * 2
     x0 = (WIDTH - box_w) // 2
@@ -87,12 +96,11 @@ def render_hook_banner_png(hook_text: str, out_path: Path) -> Optional[Path]:
     x1 = x0 + box_w
     y1 = y0 + box_h
 
-    # High-contrast dark slate pill with electric cyan border.
     draw.rounded_rectangle(
         [x0, y0, x1, y1],
         radius=28,
-        fill=(12, 18, 34, 232),
-        outline=(56, 189, 248, 255),
+        fill=(*ImageColor.getrgb(brand.box), 232),
+        outline=brand.edge,
         width=5,
     )
 
@@ -102,7 +110,7 @@ def render_hook_banner_png(hook_text: str, out_path: Path) -> Optional[Path]:
         lh = line_heights[idx]
         lx = (WIDTH - lw) // 2
         draw_y = cur_y - line_top_offsets[idx]
-        color = (250, 204, 21, 255) if idx == 0 else (255, 255, 255, 255)
+        color = brand.highlight if idx == 0 else (255, 255, 255, 255)
         draw.text((lx, draw_y), line, font=font, fill=color, stroke_width=3, stroke_fill=(0, 0, 0, 255))
         cur_y += lh + gap
 
@@ -129,20 +137,21 @@ def _png_bytes(img) -> bytes:
 
 
 @lru_cache(maxsize=2048)
-def _caption_png(tokens: tuple[str, ...], active_idx: int) -> bytes:
+def _caption_png(
+    tokens: tuple[str, ...], active_idx: int, highlight: str = PLAIN.highlight, font_file: str = ""
+) -> bytes:
     """Draw one caption strip. Cached, so repeated phrases and re-renders are not drawn again."""
     from PIL import Image, ImageDraw  # type: ignore[import-not-found]
 
     img = Image.new("RGBA", (WIDTH, CAPTION_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    font = _load_font(66)
+    max_line_w = WIDTH - 140
+    font = _fitting_font(tokens, 66, max_line_w, font_file)
 
     space_w = draw.textbbox((0, 0), " ", font=font)[2]
     token_widths = [draw.textbbox((0, 0), tok, font=font)[2] for tok in tokens]
-    total_w = sum(token_widths) + space_w * max(0, len(tokens) - 1)
 
     # Wrap gracefully to max 2 lines if chunk exceeds safe mobile margin.
-    max_line_w = WIDTH - 140
     lines: list[list[int]] = [[]]
     cur_w = 0
     for i, tw in enumerate(token_widths):
@@ -161,7 +170,7 @@ def _caption_png(tokens: tuple[str, ...], active_idx: int) -> bytes:
         x = (WIDTH - lw) // 2
         y = base_y + line_i * line_h
         for i in idxs:
-            color = (250, 204, 21, 255) if i == active_idx else (255, 255, 255, 255)
+            color = highlight if i == active_idx else (255, 255, 255, 255)
             draw.text(
                 (x, y),
                 tokens[i],
@@ -175,6 +184,32 @@ def _caption_png(tokens: tuple[str, ...], active_idx: int) -> bytes:
     return _png_bytes(img)
 
 
+def preview_banner(hook_text: str, brand: Brand) -> bytes:
+    """Return the first frame's banner and logo as one transparent 1080x1920 PNG."""
+    from PIL import Image  # type: ignore[import-not-found]
+
+    frame = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    if brand.logo and Path(brand.logo).is_file():
+        frame.alpha_composite(Image.open(brand.logo).convert("RGBA"), logo_spot(brand))
+    with tempfile.TemporaryDirectory(prefix="banner_") as tmp:
+        banner = render_hook_banner_png(hook_text, Path(tmp) / "banner.png", brand)
+        if banner is not None:
+            with Image.open(banner) as png:
+                frame.alpha_composite(png)
+    return _png_bytes(frame)
+
+
+def render_style_preview(brand: Brand) -> bytes:
+    """Return a small picture of a client's banner, logo and captions on a plain background."""
+    from PIL import Image  # type: ignore[import-not-found]
+
+    frame = Image.new("RGBA", (WIDTH, HEIGHT), "#5b6470")
+    frame.alpha_composite(Image.open(io.BytesIO(preview_banner("Your hook goes here", brand))))
+    words = _caption_png(("THIS", "WORD", "NOW"), 1, brand.highlight, font_path(brand))
+    frame.alpha_composite(Image.open(io.BytesIO(words)), (0, CAPTION_TOP))
+    return _png_bytes(frame.convert("RGB").resize((WIDTH // 2, HEIGHT // 2)))
+
+
 def build_caption_concat_script(
     segments: list[TranscriptSegment],
     clip_duration: float,
@@ -182,6 +217,7 @@ def build_caption_concat_script(
     words_per_chunk: int = 3,
     is_relative: bool = True,
     clip_start: float = 0.0,
+    brand: Brand = PLAIN,
 ) -> Optional[Path]:
     """Generate transparent PNG caption frames + an FFmpeg concat manifest.
 
@@ -212,6 +248,7 @@ def build_caption_concat_script(
     blank_path = work_dir / "blank.png"
     blank_path.write_bytes(_png_bytes(Image.new("RGBA", (WIDTH, CAPTION_HEIGHT), (0, 0, 0, 0))))
 
+    font_file = font_path(brand)
     entries: list[tuple[Path, float]] = []
     cursor = 0.0
     frame_idx = 0
@@ -231,7 +268,7 @@ def build_caption_concat_script(
             if dur <= 0.01:
                 continue
             frame_path = work_dir / f"cap_{frame_idx:04d}.png"
-            frame_path.write_bytes(_caption_png(tokens, active_i))
+            frame_path.write_bytes(_caption_png(tokens, active_i, brand.highlight, font_file))
             entries.append((frame_path, round(dur, 3)))
             cursor += dur
             frame_idx += 1

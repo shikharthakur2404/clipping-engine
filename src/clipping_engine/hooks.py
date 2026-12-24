@@ -305,6 +305,23 @@ def has_ollama_model() -> bool:
         return False
 
 
+def ask_ollama(prompt: str, schema: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """Ask the local model one question and return its answer, which has to follow ``schema``."""
+    reply = _ollama(
+        "/api/chat",
+        {
+            "model": OLLAMA_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "format": schema,
+            "stream": False,
+            "keep_alive": 0,  # unload at once: rendering needs the RAM
+            "options": {"temperature": 0, "seed": 0, "num_ctx": 4096},
+        },
+        timeout=timeout,
+    )
+    return json.loads(reply["message"]["content"])
+
+
 def rerank_with_ollama(candidates: list[ClipCandidate]) -> list[ClipCandidate]:
     """Re-order the deterministic picks with a local LLM, or return them unchanged on any problem."""
     if len(candidates) < 2:
@@ -316,31 +333,18 @@ def rerank_with_ollama(candidates: list[ClipCandidate]) -> list[ClipCandidate]:
     ids = [str(c.rank) for c in candidates]
     openings = "\n".join(f"{c.rank}: {c.hook_text[:300]}" for c in candidates)
     try:
-        reply = _ollama(
-            "/api/chat",
+        verdict = ask_ollama(
+            "Each line below is the opening of a short vertical video. Score how "
+            "strongly each one stops a viewer from scrolling, from 0 (weak) to 10 (strong). "
+            f"Reply with JSON mapping every line number to its score.\n\n{openings}",
+            # One required key per clip, so the reply cannot skip or repeat one.
             {
-                "model": OLLAMA_MODEL,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": "Each line below is the opening of a short vertical video. Score how "
-                        "strongly each one stops a viewer from scrolling, from 0 (weak) to 10 (strong). "
-                        f"Reply with JSON mapping every line number to its score.\n\n{openings}",
-                    }
-                ],
-                # One required key per clip, so the reply cannot skip or repeat one.
-                "format": {
-                    "type": "object",
-                    "properties": {i: {"type": "integer", "minimum": 0, "maximum": 10} for i in ids},
-                    "required": ids,
-                },
-                "stream": False,
-                "keep_alive": 0,  # unload at once: rendering needs the RAM
-                "options": {"temperature": 0, "seed": 0, "num_ctx": 4096},
+                "type": "object",
+                "properties": {i: {"type": "integer", "minimum": 0, "maximum": 10} for i in ids},
+                "required": ids,
             },
             timeout=120.0,
         )
-        verdict = json.loads(reply["message"]["content"])
         scores = {c.rank: float(verdict[str(c.rank)]) for c in candidates}
     except Exception as exc:  # an optional extra must never break the run
         print(f"Ollama re-rank skipped: {exc!r}")
