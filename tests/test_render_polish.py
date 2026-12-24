@@ -86,7 +86,8 @@ def test_punch_zoom_really_alternates(test_card: Path, tmp_path: Path) -> None:
 def test_progress_bar_grows_and_vignette_darkens_only_the_corners(
     test_card: Path, tmp_path: Path
 ) -> None:
-    clip = _render(test_card, 4.0, tmp_path, progress_bar=True, vignette=True)
+    plain = _render(test_card, 4.0, tmp_path / "plain", progress_bar=False, vignette=False)
+    clip = _render(test_card, 4.0, tmp_path / "vig", progress_bar=True, vignette=True)
 
     def bar(t: float) -> int:
         return sum(1 for r, _g, b in _row(clip.video_path, t, 4) if r < 110 and b > 180)
@@ -94,9 +95,10 @@ def test_progress_bar_grows_and_vignette_darkens_only_the_corners(
     assert bar(0) < 20
     assert bar(2) == pytest.approx(540, abs=40)
     assert bar(3.8) == pytest.approx(1026, abs=40)
+    plain_center = _row(plain.video_path, 2, 960)[540][0]
     corner, center = _row(clip.video_path, 2, 60)[60][0], _row(clip.video_path, 2, 960)[540][0]
-    assert center == pytest.approx(64, abs=3)
-    assert 35 < corner < 55
+    assert center == pytest.approx(plain_center, abs=3)
+    assert corner < center - 10
 
 
 @needs_ffmpeg
